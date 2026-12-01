@@ -189,6 +189,9 @@ export default function AdminPage() {
   // Bộ lọc Báo cáo Chấm công
   const [attStartDate, setAttStartDate] = useState(() => {
     const d = new Date();
+    if (d.getDate() === 1) {
+      return new Date(d.getFullYear(), d.getMonth() - 1, 1).toLocaleDateString('en-CA');
+    }
     d.setDate(1);
     return d.toLocaleDateString('en-CA');
   });
@@ -203,7 +206,7 @@ export default function AdminPage() {
 
   useEffect(() => {
     if (attStartDate) {
-      setCurrentCalDate(new Date(attStartDate));
+      setCurrentCalDate(new Date(attStartDate + 'T00:00:00'));
     }
   }, [attStartDate]);
 
@@ -3880,21 +3883,32 @@ export default function AdminPage() {
           return Math.round(diffTime / (1000 * 60 * 60 * 24)) + 1;
         };
 
-        const attStartT = new Date(attStartDate + 'T00:00:00').getTime();
-        const attEndT = new Date(attEndDate + 'T23:59:59').getTime();
+        const attStartT = new Date(attStartDate + 'T00:00:00+07:00').getTime();
+        const attEndT = new Date(attEndDate + 'T23:59:59.999+07:00').getTime();
 
-        const filteredLogs = timeLogs.filter(log => {
+        const nonRejectedUserLogs = timeLogs.filter(log => {
           if (log.status === 'Từ chối') return false;
           if (attUserId !== 'all' && log.user_id !== attUserId) return false;
+          return true;
+        });
+
+        const filteredLogs = nonRejectedUserLogs.filter(log => {
           const t = new Date(log.check_in_time).getTime();
           return t >= attStartT && t <= attEndT;
         });
 
-        const filteredLeaves = leaveRequests.filter(leave => {
+        const nonRejectedUserLeaves = leaveRequests.filter(leave => {
           if (leave.status === 'Từ chối') return false;
           if (attUserId !== 'all' && leave.user_id !== attUserId) return false;
-          const startT = new Date(leave.start_date + 'T00:00:00').getTime();
-          const endT = new Date(leave.end_date + 'T23:59:59').getTime();
+          return true;
+        });
+
+        const filteredLeaves = nonRejectedUserLeaves.filter(leave => {
+          const startStr = (leave.start_date || '').split('T')[0];
+          const endStr = (leave.end_date || '').split('T')[0];
+          if (!startStr || !endStr) return false;
+          const startT = new Date(startStr + 'T00:00:00+07:00').getTime();
+          const endT = new Date(endStr + 'T23:59:59.999+07:00').getTime();
           return (startT <= attEndT && endT >= attStartT);
         });
 
@@ -3937,7 +3951,7 @@ export default function AdminPage() {
         const totalLeaveDays = summaryRows.reduce((acc, r) => acc + (attUserId === 'all' || r.userId === attUserId ? r.totalLeaveDays : 0), 0);
         const totalLeaveHours = summaryRows.reduce((acc, r) => acc + (attUserId === 'all' || r.userId === attUserId ? r.totalLeaveHours : 0), 0);
 
-        const shiftsDetails = filteredLogs.map(log => {
+        const mapShiftToDetail = (log: any) => {
           let hours = 0;
           if (log.check_out_time) {
             const start = new Date(log.check_in_time).getTime();
@@ -3946,7 +3960,7 @@ export default function AdminPage() {
             if (diff > 0) hours = diff / (1000 * 60 * 60);
           }
           const staff = users.find(u => u.id === log.user_id);
-          
+
           // Tính ngày dạng YYYY-MM-DD theo múi giờ GMT+7 địa phương
           const checkInDate = new Date(log.check_in_time);
           const localTime = new Date(checkInDate.getTime() + (7 * 60 * 60 * 1000));
@@ -3957,26 +3971,26 @@ export default function AdminPage() {
 
           return {
             staffName: staff?.full_name || log.users?.full_name || 'Nhân viên',
-            date: new Date(log.check_in_time).toLocaleDateString('vi-VN'),
+            date: new Date(log.check_in_time).toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }),
             localYmd: localYmd,
             shiftName: log.shift,
-            checkIn: new Date(log.check_in_time).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) + ' ' + new Date(log.check_in_time).toLocaleDateString('vi-VN'),
-            checkOut: log.check_out_time ? new Date(log.check_out_time).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) + ' ' + new Date(log.check_out_time).toLocaleDateString('vi-VN') : '-',
+            checkIn: new Date(log.check_in_time).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Ho_Chi_Minh' }) + ' ' + new Date(log.check_in_time).toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }),
+            checkOut: log.check_out_time ? new Date(log.check_out_time).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Ho_Chi_Minh' }) + ' ' + new Date(log.check_out_time).toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }) : '-',
             hours: hours,
             status: log.status,
             noteIn: log.ghi_chu_vao || '',
             noteOut: log.ghi_chu_ra || '',
-            submittedAt: log.submitted_at ? new Date(log.submitted_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) : '-',
-            realCheckOut: log.real_check_out_time ? new Date(log.real_check_out_time).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) : '-'
+            submittedAt: log.submitted_at ? new Date(log.submitted_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Ho_Chi_Minh' }) : '-',
+            realCheckOut: log.real_check_out_time ? new Date(log.real_check_out_time).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Ho_Chi_Minh' }) : '-'
           };
-        });
+        };
 
-        const leavesDetails = filteredLeaves.map(leave => {
+        const mapLeaveToDetail = (leave: any) => {
           const staff = users.find(u => u.id === leave.user_id);
           const startStr = new Date(leave.start_date).toLocaleDateString('vi-VN');
           const endStr = new Date(leave.end_date).toLocaleDateString('vi-VN');
           const daysInPeriod = getOverlapDays(leave.start_date, leave.end_date, attStartDate, attEndDate);
-          
+
           const startYmd = leave.start_date.split('T')[0];
           const endYmd = leave.end_date.split('T')[0];
 
@@ -3990,7 +4004,25 @@ export default function AdminPage() {
             reason: leave.reason,
             status: leave.status
           };
-        });
+        };
+
+        const shiftsDetails = filteredLogs.map(mapShiftToDetail);
+        const calendarShiftsDetails = nonRejectedUserLogs.map(mapShiftToDetail);
+        const leavesDetails = filteredLeaves.map(mapLeaveToDetail);
+        const calendarLeavesDetails = nonRejectedUserLeaves.map(mapLeaveToDetail);
+
+        const nowDate = new Date();
+        const todayStr = nowDate.toLocaleDateString('en-CA');
+        const thisMonthStartStr = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).toLocaleDateString('en-CA');
+        const prevMonthStartStr = new Date(nowDate.getFullYear(), nowDate.getMonth() - 1, 1).toLocaleDateString('en-CA');
+        const prevMonthEndStr = new Date(nowDate.getFullYear(), nowDate.getMonth(), 0).toLocaleDateString('en-CA');
+        const last30StartStr = new Date(nowDate.getTime() - 29 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
+        const earliestLogYmd = timeLogs.length > 0
+          ? timeLogs.reduce((min, l) => {
+              const ymd = new Date(new Date(l.check_in_time).getTime() + 7 * 3600 * 1000).toISOString().slice(0, 10);
+              return ymd < min ? ymd : min;
+            }, todayStr)
+          : '2026-07-01';
 
         return (
           <div className="space-y-6">
@@ -4017,8 +4049,38 @@ export default function AdminPage() {
                 </div>
               </div>
 
+              {/* Chọn nhanh khoảng thời gian */}
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-coffee-light/50 text-xs">
+                <span className="font-bold text-coffee-medium mr-1">Chọn nhanh:</span>
+                {[
+                  { label: 'Tháng này', start: thisMonthStartStr, end: todayStr },
+                  { label: 'Tháng trước', start: prevMonthStartStr, end: prevMonthEndStr },
+                  { label: '30 ngày qua', start: last30StartStr, end: todayStr },
+                  { label: 'Tất cả lịch sử', start: earliestLogYmd, end: todayStr }
+                ].map(preset => {
+                  const isActive = attStartDate === preset.start && attEndDate === preset.end;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        setAttStartDate(preset.start);
+                        setAttEndDate(preset.end);
+                      }}
+                      className={`px-3 py-1.5 rounded-xl font-bold transition cursor-pointer ${
+                        isActive
+                          ? 'bg-coffee-primary text-white shadow-sm'
+                          : 'bg-[#FAF6F0] text-coffee-dark hover:bg-coffee-light/60 border border-coffee-light/50'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
               {/* Bộ lọc */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-coffee-light/50 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
                 <div className="space-y-1">
                   <label className="font-bold text-coffee-medium uppercase">Từ ngày</label>
                   <input
@@ -4193,7 +4255,7 @@ export default function AdminPage() {
               <CalendarDayDetailsModal
                 type={attendanceSubTab === 'shifts' ? 'shifts' : 'leaves'}
                 day={selectedCalendarDay}
-                items={attendanceSubTab === 'shifts' ? shiftsDetails : leavesDetails}
+                items={attendanceSubTab === 'shifts' ? calendarShiftsDetails : calendarLeavesDetails}
                 onClose={() => setSelectedCalendarDay(null)}
               />
             )}
@@ -4202,7 +4264,7 @@ export default function AdminPage() {
               viewMode === 'calendar' ? (
                 <CalendarView
                   type="shifts"
-                  items={shiftsDetails}
+                  items={calendarShiftsDetails}
                   currentCalDate={currentCalDate}
                   setCurrentCalDate={setCurrentCalDate}
                   onSelectDay={(day) => setSelectedCalendarDay(day)}
@@ -4256,7 +4318,7 @@ export default function AdminPage() {
               viewMode === 'calendar' ? (
                 <CalendarView
                   type="leaves"
-                  items={leavesDetails}
+                  items={calendarLeavesDetails}
                   currentCalDate={currentCalDate}
                   setCurrentCalDate={setCurrentCalDate}
                   onSelectDay={(day) => setSelectedCalendarDay(day)}
