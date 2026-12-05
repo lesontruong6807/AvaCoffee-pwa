@@ -6,15 +6,21 @@ echo     AVA COFFEE - AN DROID APK AUTOMATED BUILD SCRIPT
 echo =======================================================
 echo.
 
-:: 1. Cau hinh JDK tu OpenJDK (da kiem tra co san tren may cua ban)
-set "JAVA_HOME=C:\Users\sonle\.jdks\openjdk-23.0.2"
-set "PATH=%JAVA_HOME%\bin;%PATH%"
+:: 1. Cau hinh JDK (Eclipse Adoptium JDK 21 dang cai tren may)
+::    Neu da nang cap JDK len ban khac thi tu dong lay ban jdk-* moi trong thu muc Eclipse Adoptium,
+::    khong co thi dung Java san co trong PATH.
+set "JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-21.0.13.9-hotspot"
+if not exist "%JAVA_HOME%\bin\java.exe" (
+    set "JAVA_HOME="
+    for /d %%D in ("C:\Program Files\Eclipse Adoptium\jdk-*") do set "JAVA_HOME=%%~fD"
+)
+if defined JAVA_HOME set "PATH=%JAVA_HOME%\bin;%PATH%"
 
-echo [1/4] Kiem tra phien ban Java (Yeu cau JDK 11 tro len)...
+echo [1/4] Kiem tra phien ban Java (Yeu cau JDK 17 tro len)...
 java -version
 if %ERRORLEVEL% neq 0 (
-    echo [LOI] Khong tim thay Java 17 trong thu muc IntelliJ JBR.
-    echo Vui long kiem tra lai duong dan JDK.
+    echo [LOI] Khong tim thay Java tren may.
+    echo Vui long cai JDK 17 tro len, vi du Eclipse Adoptium JDK 21.
     pause
     exit /b %ERRORLEVEL%
 )
