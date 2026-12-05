@@ -212,7 +212,6 @@ export default function AdminPage() {
   const [viewMode, setViewMode] = useState<'calendar' | 'table'>('calendar');
   const [currentCalDate, setCurrentCalDate] = useState<Date>(() => new Date());
   const [selectedCalendarDay, setSelectedCalendarDay] = useState<Date | null>(null);
-  const [salesTypeTab, setSalesTypeTab] = useState<'all' | 'dinein' | 'takeaway'>('all');
 
   useEffect(() => {
     if (attStartDate) {
@@ -1652,42 +1651,21 @@ export default function AdminPage() {
     return true;
   });
 
-  // --- Tính toán thống kê bán hàng Admin (Phân tách Tại quán & Mang đi) ---
+  // --- Tính toán thống kê bán hàng Admin (gộp theo món, không tách tại quán / mang đi) ---
   const itemsFromOrders = paidOrders.flatMap(o => (o.order_items || []).map((it: any) => ({ ...it, order_id: o.id })));
   const matchedFromAllItems = allOrderItems.filter(item => paidOrders.some(o => o.id === item.order_id));
   const rangeOrderItems = itemsFromOrders.length > 0 ? itemsFromOrders : matchedFromAllItems;
 
-  const salesMap: { 
-    [key: string]: { 
-      id: string;
-      product_id: string;
-      name: string; 
-      baseName: string;
-      isTakeaway: boolean;
-      type: 'Tại quán' | 'Mang đi';
-      quantity: number; 
-      price: number; 
-      subtotal: number;
-    } 
-  } = {};
+  const salesMap: { [key: string]: { name: string; quantity: number; price: number; subtotal: number } } = {};
   
   rangeOrderItems.forEach((item: any) => {
     const prodId = item.product_id;
     const qty = Number(item.quantity || 0);
     const price = Number(item.unit_price || item.products?.price || item.price || 0);
-    const parentOrder = paidOrders.find(o => o.id === item.order_id);
-    const isTakeaway = parentOrder?.table_id === 'tb_mangve' || parentOrder?.tables?.table_name === 'Khách mang về';
-    const key = `${prodId}_${isTakeaway ? 'takeaway' : 'dinein'}`;
-    const rawName = item.products?.name || item.ten_san_pham || item.name || 'Sản phẩm';
-
+    const key = prodId;
     if (!salesMap[key]) {
       salesMap[key] = {
-        id: key,
-        product_id: prodId,
-        baseName: rawName,
-        name: isTakeaway ? `${rawName} (Mang đi)` : rawName,
-        isTakeaway,
-        type: isTakeaway ? 'Mang đi' : 'Tại quán',
+        name: item.products?.name || item.ten_san_pham || item.name || 'Sản phẩm',
         quantity: 0,
         price: price,
         subtotal: 0
@@ -1700,11 +1678,7 @@ export default function AdminPage() {
     }
   });
 
-  const sortedSales = Object.values(salesMap).sort((a, b) => {
-    const nameCompare = a.baseName.localeCompare(b.baseName, 'vi', { sensitivity: 'base' });
-    if (nameCompare !== 0) return nameCompare;
-    return (a.isTakeaway ? 1 : 0) - (b.isTakeaway ? 1 : 0);
-  });
+  const sortedSales = Object.values(salesMap).sort((a, b) => b.quantity - a.quantity);
 
   let lyDen = 0;
   let lyTrang = 0;
@@ -3498,17 +3472,13 @@ export default function AdminPage() {
 
       {/* 2.5. TAB BÁO CÁO BÁN HÀNG (SẢN PHẨM & LY) */}
       {adminTab === 'sales' && (() => {
-        const filteredSales = sortedSales.filter((item: any) => {
-          if (salesTypeTab === 'all') return true;
-          if (salesTypeTab === 'takeaway') return item.isTakeaway;
-          return !item.isTakeaway;
-        });
+        const filteredSales = sortedSales;
         const totalFilteredQty = filteredSales.reduce((acc: number, item: any) => acc + item.quantity, 0);
         const totalFilteredRevenue = filteredSales.reduce((acc: number, item: any) => acc + item.subtotal, 0);
 
         return (
           <div className="space-y-6">
-            {/* Bộ lọc khoảng ngày & Phân loại hình thức */}
+            {/* Bộ lọc khoảng ngày */}
             <div className="bg-white p-5 rounded-3xl border border-coffee-light flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-sm">
               <div className="flex flex-wrap items-center gap-3.5 text-xs">
                 <div className="flex items-center space-x-2">
@@ -3530,64 +3500,13 @@ export default function AdminPage() {
                   />
                 </div>
               </div>
-
-              {/* Tabs Lọc: Tất cả món / Tại quán / Mang đi */}
-              <div className="flex flex-wrap items-center gap-2 bg-[#FAF6F0] p-1.5 rounded-2xl border border-coffee-light/60">
-                <button
-                  onClick={() => setSalesTypeTab('all')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer flex items-center space-x-1.5 ${
-                    salesTypeTab === 'all'
-                      ? 'bg-coffee-primary text-white shadow-sm'
-                      : 'text-coffee-medium hover:text-coffee-dark hover:bg-white/60'
-                  }`}
-                >
-                  <span>🌟 Tất cả món</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                    salesTypeTab === 'all' ? 'bg-white/20 text-white' : 'bg-coffee-light/40 text-coffee-dark'
-                  }`}>
-                    {sortedSales.length}
-                  </span>
-                </button>
-
-                <button
-                  onClick={() => setSalesTypeTab('dinein')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer flex items-center space-x-1.5 ${
-                    salesTypeTab === 'dinein'
-                      ? 'bg-blue-600 text-white shadow-sm'
-                      : 'text-blue-800 hover:bg-blue-100/60'
-                  }`}
-                >
-                  <span>🪑 Tại quán</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                    salesTypeTab === 'dinein' ? 'bg-white/20 text-white' : 'bg-blue-200/70 text-blue-900'
-                  }`}>
-                    {sortedSales.filter((i: any) => !i.isTakeaway).length}
-                  </span>
-                </button>
-
-                <button
-                  onClick={() => setSalesTypeTab('takeaway')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer flex items-center space-x-1.5 ${
-                    salesTypeTab === 'takeaway'
-                      ? 'bg-amber-600 text-white shadow-sm'
-                      : 'text-amber-800 hover:bg-amber-100/60'
-                  }`}
-                >
-                  <span>🛵 Mang đi</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                    salesTypeTab === 'takeaway' ? 'bg-white/20 text-white' : 'bg-amber-200/70 text-amber-900'
-                  }`}>
-                    {sortedSales.filter((i: any) => i.isTakeaway).length}
-                  </span>
-                </button>
-              </div>
             </div>
 
             {/* Header Báo Cáo Bán Hàng */}
             <div className="bg-white p-5 rounded-3xl border border-coffee-light flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
               <div>
                 <h3 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider">🛍️ Báo cáo Bán hàng & Sử dụng ly</h3>
-                <p className="text-xs text-coffee-medium mt-1">Thống kê chi tiết từng dòng món ăn Tại quán và Mang đi từ <strong>{new Date(repStartDate).toLocaleDateString('vi-VN')}</strong> đến <strong>{new Date(repEndDate).toLocaleDateString('vi-VN')}</strong>.</p>
+                <p className="text-xs text-coffee-medium mt-1">Thống kê chi tiết các món ăn và các loại ly xuất bán từ <strong>{new Date(repStartDate).toLocaleDateString('vi-VN')}</strong> đến <strong>{new Date(repEndDate).toLocaleDateString('vi-VN')}</strong>.</p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
@@ -3640,11 +3559,11 @@ export default function AdminPage() {
               </div>
             </div>
 
-            {/* Bảng liệt kê chi tiết các món ăn bán ra (Phân tách Tại quán / Mang đi) */}
+            {/* Bảng liệt kê chi tiết các món ăn bán ra */}
             <div className="bg-white p-6 rounded-3xl border border-coffee-light shadow-sm space-y-4">
               <div className="flex items-center justify-between border-b border-coffee-light pb-2.5">
                 <h4 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider">
-                  📋 Danh sách món ăn bán ra ({salesTypeTab === 'all' ? 'Tất cả' : salesTypeTab === 'takeaway' ? 'Mang đi' : 'Tại quán'})
+                  📋 Danh sách món ăn bán ra (Xếp theo số lượng giảm dần)
                 </h4>
                 <span className="text-xs font-bold text-coffee-medium">
                   {totalFilteredQty} ly • <strong className="text-coffee-primary">{totalFilteredRevenue.toLocaleString('vi-VN')}đ</strong>
@@ -3652,15 +3571,14 @@ export default function AdminPage() {
               </div>
 
               {filteredSales.length === 0 ? (
-                <p className="text-xs text-coffee-medium/70 italic text-center py-8">Không có dữ liệu món ăn bán ra trong nhóm này.</p>
+                <p className="text-xs text-coffee-medium/70 italic text-center py-8">Không có dữ liệu món ăn bán ra trong khoảng thời gian này.</p>
               ) : (
                 <div className="overflow-x-auto border border-coffee-light rounded-2xl bg-white shadow-sm">
-                  <table className="w-full text-xs text-left min-w-[550px]">
+                  <table className="w-full text-xs text-left min-w-[500px]">
                     <thead>
                       <tr className="bg-[#FAF6F0] text-coffee-medium font-bold border-b border-coffee-light/60 uppercase tracking-wider text-[10px] whitespace-nowrap">
                         <th className="p-3.5 w-12 text-center">STT</th>
                         <th className="p-3.5">Tên món</th>
-                        <th className="p-3.5 text-center">Hình thức</th>
                         <th className="p-3.5 text-center">Số lượng</th>
                         <th className="p-3.5 text-right">Đơn giá</th>
                         <th className="p-3.5 text-right">Thành tiền</th>
@@ -3668,21 +3586,10 @@ export default function AdminPage() {
                     </thead>
                     <tbody className="divide-y divide-coffee-light/50">
                       {filteredSales.map((item: any, idx: number) => (
-                        <tr key={item.id || idx} className="hover:bg-[#FAF6F0]/20 transition whitespace-nowrap">
+                        <tr key={idx} className="hover:bg-[#FAF6F0]/20 transition whitespace-nowrap">
                           <td className="p-3.5 text-center text-coffee-medium font-bold">{idx + 1}</td>
                           <td className="p-3.5 font-extrabold text-coffee-dark">
                             <span>{item.name}</span>
-                          </td>
-                          <td className="p-3.5 text-center">
-                            {item.isTakeaway ? (
-                              <span className="inline-flex items-center gap-1 font-bold text-amber-700 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-lg text-[10px]">
-                                🛵 Mang đi
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 font-bold text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-lg text-[10px]">
-                                🪑 Tại quán
-                              </span>
-                            )}
                           </td>
                           <td className="p-3.5 text-center">
                             <span className="font-extrabold text-coffee-primary bg-coffee-accent/25 px-2.5 py-0.5 rounded-lg text-[11px] whitespace-nowrap">
@@ -3700,8 +3607,8 @@ export default function AdminPage() {
                     </tbody>
                     <tfoot>
                       <tr className="bg-[#FAF6F0]/80 font-bold border-t-2 border-coffee-light text-coffee-dark text-xs">
-                        <td colSpan={3} className="p-3.5 uppercase tracking-wider text-coffee-medium">
-                          TỔNG CỘNG ({salesTypeTab === 'all' ? 'TẤT CẢ MÓN' : salesTypeTab === 'takeaway' ? 'MANG ĐI' : 'TẠI QUÁN'}):
+                        <td colSpan={2} className="p-3.5 uppercase tracking-wider text-coffee-medium">
+                          TỔNG CỘNG:
                         </td>
                         <td className="p-3.5 text-center font-black text-coffee-primary text-sm">
                           {totalFilteredQty} ly
@@ -4066,7 +3973,7 @@ export default function AdminPage() {
             <div className="bg-white p-6 rounded-3xl shadow-sm border border-coffee-light flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1">
                 <h3 className="font-extrabold text-lg text-coffee-dark">Danh Sách Đồ Uống</h3>
-                <p className="text-xs text-coffee-medium">Cập nhật giá mang đi, giá tại quán, trạng thái còn hàng/hết hàng và thêm đồ uống mới.</p>
+                <p className="text-xs text-coffee-medium">Cập nhật giá bán, trạng thái còn hàng/hết hàng và thêm đồ uống mới.</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button

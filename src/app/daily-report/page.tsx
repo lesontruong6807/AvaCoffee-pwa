@@ -164,42 +164,21 @@ export default function DailyReportPage() {
     // Tiền mặt thực tế còn lại trong két cuối ca = Tiền mặt thu - Tiền mặt xuất trả hàng trong ca
     const currentCash = Math.max(0, totalCash - restockCosts);
 
-    // --- Tính toán thống kê bán hàng (Phân loại rõ ràng Tại quán & Mang đi) ---
+    // --- Tính toán thống kê bán hàng (gộp theo món, không tách tại quán / mang đi) ---
     const itemsFromOrders = shiftOrders.flatMap(o => (o.order_items || []).map((it: any) => ({ ...it, order_id: o.id })));
     const matchedFromOrderItems = orderItems.filter(item => shiftOrders.some(o => o.id === item.order_id));
     const shiftItems = itemsFromOrders.length > 0 ? itemsFromOrders : matchedFromOrderItems;
 
-    const salesMap: { 
-      [key: string]: { 
-        id: string;
-        product_id: string;
-        name: string; 
-        baseName: string;
-        isTakeaway: boolean;
-        type: 'Tại quán' | 'Mang đi';
-        quantity: number; 
-        price: number; 
-        subtotal: number;
-      } 
-    } = {};
+    const salesMap: { [key: string]: { name: string; quantity: number; price: number; subtotal: number } } = {};
     
     shiftItems.forEach(item => {
       const prodId = item.product_id;
       const qty = Number(item.quantity || 0);
       const price = Number(item.unit_price || item.products?.price || item.price || 0);
-      const parentOrder = shiftOrders.find(o => o.id === item.order_id);
-      const isTakeaway = parentOrder?.table_id === 'tb_mangve' || parentOrder?.tables?.table_name === 'Khách mang về';
-      const key = `${prodId}_${isTakeaway ? 'takeaway' : 'dinein'}`;
-      const rawName = item.products?.name || item.ten_san_pham || item.name || 'Sản phẩm';
-
+      const key = prodId;
       if (!salesMap[key]) {
         salesMap[key] = {
-          id: key,
-          product_id: prodId,
-          baseName: rawName,
-          name: isTakeaway ? `${rawName} (Mang đi)` : rawName,
-          isTakeaway,
-          type: isTakeaway ? 'Mang đi' : 'Tại quán',
+          name: item.products?.name || item.ten_san_pham || item.name || 'Sản phẩm',
           quantity: 0,
           price: price,
           subtotal: 0
@@ -212,11 +191,7 @@ export default function DailyReportPage() {
       }
     });
 
-    const sortedSales = Object.values(salesMap).sort((a, b) => {
-      const nameCompare = a.baseName.localeCompare(b.baseName, 'vi', { sensitivity: 'base' });
-      if (nameCompare !== 0) return nameCompare;
-      return (a.isTakeaway ? 1 : 0) - (b.isTakeaway ? 1 : 0);
-    });
+    const sortedSales = Object.values(salesMap).sort((a, b) => b.quantity - a.quantity);
 
     let lyDen = 0;
     let lyTrang = 0;
@@ -401,9 +376,6 @@ function ShiftMetricsSection({ metrics, currentUser, onRefresh }: { metrics: any
   const [expandedOrderItems, setExpandedOrderItems] = useState<any[]>([]);
   const [loadingExpandedItems, setLoadingExpandedItems] = useState<boolean>(false);
 
-  // State lọc món: Tất cả / Tại quán / Mang đi
-  const [salesFilterTab, setSalesFilterTab] = useState<'all' | 'dinein' | 'takeaway'>('all');
-
   // State Modal Hủy đơn kiểm duyệt 2 chiều
   const [cancelModalOrder, setCancelModalOrder] = useState<any | null>(null);
   const [cancelReason, setCancelReason] = useState<string>('');
@@ -562,123 +534,31 @@ function ShiftMetricsSection({ metrics, currentUser, onRefresh }: { metrics: any
           )}
         </div>
 
-        {/* Thanh lọc phân loại: Tất cả / Tại quán / Mang đi */}
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <div className="flex items-center gap-1.5 bg-[#FAF6F0] p-1 rounded-xl border border-coffee-light/60">
-            <button
-              type="button"
-              onClick={() => setSalesFilterTab('all')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                salesFilterTab === 'all'
-                  ? 'bg-[#4A3525] text-white shadow-2xs'
-                  : 'text-coffee-dark hover:bg-white/60'
-              }`}
-            >
-              Tất cả món ({metrics.sales.sortedSales.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSalesFilterTab('dinein')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                salesFilterTab === 'dinein'
-                  ? 'bg-[#4A3525] text-white shadow-2xs'
-                  : 'text-coffee-dark hover:bg-white/60'
-              }`}
-            >
-              Tại quán ({metrics.sales.sortedSales.filter((i: any) => !i.isTakeaway).length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSalesFilterTab('takeaway')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                salesFilterTab === 'takeaway'
-                  ? 'bg-[#4A3525] text-white shadow-2xs'
-                  : 'text-coffee-dark hover:bg-white/60'
-              }`}
-            >
-              Mang đi ({metrics.sales.sortedSales.filter((i: any) => i.isTakeaway).length})
-            </button>
-          </div>
+        {/* Bảng danh sách món ăn đã bán */}
+        <div className="overflow-x-auto rounded-xl border border-coffee-light/80">
+          <table className="w-full text-left border-collapse min-w-[500px]">
+            <thead>
+              <tr className="bg-coffee-light/40 border-b border-coffee-light text-coffee-medium text-[10px] font-extrabold uppercase tracking-wider">
+                <th className="py-2.5 px-3 w-12 text-center">STT</th>
+                <th className="py-2.5 px-3">Tên món</th>
+                <th className="py-2.5 px-3 text-center">Số lượng</th>
+                <th className="py-2.5 px-3 text-right">Đơn giá</th>
+                <th className="py-2.5 px-3 text-right">Thành tiền</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-coffee-light/35">
+              {metrics.sales.sortedSales.map((item: any, index: number) => (
+                <tr key={index} className="hover:bg-coffee-light/10 text-xs font-medium text-coffee-dark transition whitespace-nowrap">
+                  <td className="py-2.5 px-3 text-center text-coffee-medium font-mono">{index + 1}</td>
+                  <td className="py-2.5 px-3 font-extrabold text-coffee-dark">{item.name || item.product_name || 'Món ăn'}</td>
+                  <td className="py-2.5 px-3 text-center font-bold text-coffee-medium">{item.quantity} ly</td>
+                  <td className="py-2.5 px-3 text-right text-coffee-medium">{Number(item.price || 0).toLocaleString('vi-VN')}đ</td>
+                  <td className="py-2.5 px-3 text-right font-bold text-coffee-primary">{Number(item.subtotal || 0).toLocaleString('vi-VN')}đ</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
-
-        {/* Bảng danh sách món ăn đã bán tách riêng dòng Tại quán và Mang đi */}
-        {(() => {
-          const filteredSales = metrics.sales.sortedSales.filter((item: any) => {
-            if (salesFilterTab === 'dinein') return !item.isTakeaway;
-            if (salesFilterTab === 'takeaway') return item.isTakeaway;
-            return true;
-          });
-          const totalFilteredQty = filteredSales.reduce((sum: number, item: any) => sum + (item.quantity || 0), 0);
-          const totalFilteredAmount = filteredSales.reduce((sum: number, item: any) => sum + (item.subtotal || 0), 0);
-
-          return (
-            <div className="overflow-x-auto rounded-xl border border-coffee-light/80">
-              <table className="w-full text-left border-collapse min-w-[550px]">
-                <thead>
-                  <tr className="bg-coffee-light/40 border-b border-coffee-light text-coffee-medium text-[10px] font-extrabold uppercase tracking-wider">
-                    <th className="py-2.5 px-3 w-12 text-center">STT</th>
-                    <th className="py-2.5 px-3">Tên món</th>
-                    <th className="py-2.5 px-3 text-center">Hình thức</th>
-                    <th className="py-2.5 px-3 text-center">Số lượng</th>
-                    <th className="py-2.5 px-3 text-right">Đơn giá</th>
-                    <th className="py-2.5 px-3 text-right">Thành tiền</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-coffee-light/35">
-                  {filteredSales.map((item: any, index: number) => (
-                    <tr key={index} className="hover:bg-coffee-light/10 text-xs font-medium text-coffee-dark transition whitespace-nowrap">
-                      <td className="py-2.5 px-3 text-center text-coffee-medium font-mono">{index + 1}</td>
-                      <td className="py-2.5 px-3 font-extrabold text-coffee-dark">
-                        {item.name || 'Món ăn'}
-                      </td>
-                      <td className="py-2.5 px-3 text-center">
-                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          item.isTakeaway 
-                            ? 'bg-amber-100 text-amber-800 border border-amber-200' 
-                            : 'bg-blue-100 text-blue-800 border border-blue-200'
-                        }`}>
-                          {item.type}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-center font-extrabold text-coffee-dark">
-                        {item.quantity} ly
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-coffee-medium">
-                        {Number(item.price || 0).toLocaleString('vi-VN')}đ
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-black text-coffee-primary">
-                        {Number(item.subtotal || 0).toLocaleString('vi-VN')}đ
-                      </td>
-                    </tr>
-                  ))}
-                  {filteredSales.length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="py-6 text-center text-xs text-coffee-medium italic">
-                        Không có dữ liệu cho mục này
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-                {filteredSales.length > 0 && (
-                  <tfoot>
-                    <tr className="bg-[#FAF6F0] border-t-2 border-coffee-light/80 text-xs font-black text-coffee-dark">
-                      <td colSpan={3} className="py-3 px-3 uppercase tracking-wider text-coffee-dark font-extrabold">
-                        Tổng cộng {salesFilterTab === 'dinein' ? 'Tại quán' : salesFilterTab === 'takeaway' ? 'Mang đi' : ''} ({filteredSales.length} dòng):
-                      </td>
-                      <td className="py-3 px-3 text-center font-black text-coffee-primary text-sm font-mono">
-                        {totalFilteredQty} ly
-                      </td>
-                      <td className="py-3 px-3 text-right text-coffee-medium">-</td>
-                      <td className="py-3 px-3 text-right font-black text-coffee-primary text-sm font-mono">
-                        {totalFilteredAmount.toLocaleString('vi-VN')}đ
-                      </td>
-                    </tr>
-                  </tfoot>
-                )}
-              </table>
-            </div>
-          );
-        })()}
       </div>
 
       {/* Bảng tính dòng tiền thực tế */}
