@@ -1,9 +1,11 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
-import { db, getCurrentUser, formatIngredientStock, formatIngredientRefill } from '@/lib/database';
+import { db, getCurrentUser, formatIngredientStock, formatIngredientRefill, resolveItemCupId, createCoalescedRefresher } from '@/lib/database';
 import { toast } from '@/lib/toast';
+import PromotionsManager from '@/components/PromotionsManager';
+import { getPromoSavings } from '@/lib/promotions';
 import { 
   ShieldCheck, 
   Clock, 
@@ -28,6 +30,7 @@ import {
   Coffee,
   CheckCircle2,
   Map,
+  Tag,
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
@@ -39,7 +42,8 @@ import {
   FileSpreadsheet,
   FileJson,
   Database,
-  ShieldAlert
+  ShieldAlert,
+  Search
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { 
@@ -54,6 +58,7 @@ import {
   exportFullDatabaseToExcel
 } from '@/lib/exportUtils';
 import { printTestTicket } from '@/lib/printerService';
+import { compressProductImage, estimateBase64SizeKB, recompressImageSource } from '@/lib/imageUtils';
 
 const generateShortId = (prefix: string = '') => {
   return `${prefix}${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 7)}`;
@@ -61,7 +66,7 @@ const generateShortId = (prefix: string = '') => {
 
 export default function AdminPage() {
   const [currentUser, setCurrentUser] = useState<any>(null);
-  const [adminTab, setAdminTab] = useState<'approvals' | 'reports' | 'sales' | 'inventory' | 'products' | 'staff' | 'attendance' | 'expenses' | 'overtime' | 'tables' | 'settings'>('approvals');
+  const [adminTab, setAdminTab] = useState<'approvals' | 'reports' | 'sales' | 'inventory' | 'products' | 'promotions' | 'staff' | 'attendance' | 'expenses' | 'overtime' | 'tables' | 'settings'>('approvals');
   const [loading, setLoading] = useState(true);
 
   // Dữ liệu quản trị mở rộng
@@ -128,9 +133,15 @@ export default function AdminPage() {
   const [editingProduct, setEditingProduct] = useState<any>(null);
   const [prodName, setProdName] = useState('');
   const [prodPrice, setProdPrice] = useState(0);
+  const [prodTakeawayPrice, setProdTakeawayPrice] = useState(0);
+  const [prodDineinPrice, setProdDineinPrice] = useState(0);
+  const [prodSearchQuery, setProdSearchQuery] = useState('');
+  const [prodSelectedCategory, setProdSelectedCategory] = useState('all');
   const [prodBaseCost, setProdBaseCost] = useState(0);
   const [prodCategoryId, setProdCategoryId] = useState('');
   const [prodImageUrl, setProdImageUrl] = useState('');
+  const [isCompressingImage, setIsCompressingImage] = useState(false);
+  const [prodImageSizeKB, setProdImageSizeKB] = useState<number | null>(null);
   const [prodStatus, setProdStatus] = useState<'Còn hàng' | 'Hết hàng'>('Còn hàng');
   const [prodRecipeList, setProdRecipeList] = useState<Array<{
     id: string;
@@ -203,6 +214,7 @@ export default function AdminPage() {
   const [viewMode, setViewMode] = useState<'calendar' | 'table'>('calendar');
   const [currentCalDate, setCurrentCalDate] = useState<Date>(() => new Date());
   const [selectedCalendarDay, setSelectedCalendarDay] = useState<Date | null>(null);
+  const [salesTypeTab, setSalesTypeTab] = useState<'all' | 'dinein' | 'takeaway'>('all');
 
   useEffect(() => {
     if (attStartDate) {
@@ -251,37 +263,48 @@ export default function AdminPage() {
     }
   };
 
-  const loadAllData = async () => {
-    setLoading(true);
+  const loadAllData = async (isBackground = false) => {
+    if (!isBackground) setLoading(true);
     try {
-      const [logs, leaves, ords, prods, cats, usrs, invLogs, ings, ordItems, exps, recs, tbls, settings] = await Promise.all([
+      const results = await Promise.allSettled([
         db.getTimeLogs(),
         db.getLeaveRequests(),
-        db.getOrders(),
+        // Chỉ tải hóa đơn trong khoảng ngày đang xem ở Báo cáo doanh thu (+ mọi đơn chờ duyệt hủy)
+        db.getOrdersForRange(repRangeRef.current.start, repRangeRef.current.end),
         db.getProducts(),
         db.getCategories(),
         db.getUsers(),
         db.getInventoryLogs(),
         db.getIngredients(),
-        db.getAllOrderItems(),
+        Promise.resolve(null), // (danh sách món đã đi kèm hóa đơn ở trên)
         db.getExpenses(),
         db.getRecipes(),
         db.getTables(true),
         db.getStoreSettings()
       ]);
-      setTimeLogs(logs);
-      setLeaveRequests(leaves);
-      setOrders(ords);
-      setProducts(prods);
-      setCategories(cats);
-      setUsers(usrs);
-      setInventoryLogs(invLogs);
-      setIngredients(ings);
-      setAllOrderItems(ordItems);
-      setExpenses(exps);
-      setRecipes(recs);
-      setTables(tbls);
+
+      const val = (idx: number, fallback: any = []) => 
+        results[idx].status === 'fulfilled' ? (results[idx] as PromiseFulfilledResult<any>).value : fallback;
+
+      setTimeLogs(val(0));
+      setLeaveRequests(val(1));
+      // Lỗi mạng khi tải hóa đơn -> giữ nguyên số liệu đang hiển thị, không xóa trắng báo cáo
+      if (results[2].status === 'fulfilled') {
+        const rangeData = (results[2] as PromiseFulfilledResult<any>).value;
+        setOrders(rangeData.orders);
+        setAllOrderItems(rangeData.items);
+      }
+      setProducts(val(3));
+      setCategories(val(4));
+      setUsers(val(5));
+      setInventoryLogs(val(6));
+      setIngredients(val(7));
+      setExpenses(val(9));
+      setRecipes(val(10));
+      setTables(val(11));
+      const settings = val(12, null);
       setStoreSettings(settings);
+
       if (settings) {
         setCfgStoreName(settings.store_name || 'AVA COFFEE');
         setCfgStoreAddress(settings.store_address || 'Hóc Môn, TP. Hồ Chí Minh');
@@ -306,26 +329,83 @@ export default function AdminPage() {
       setLoading(false);
     }
 
-    const unsubInv = db.subscribeToInventoryChanges(() => {
-      loadAllData();
-    });
-    const unsubReport = db.subscribeToReportChanges(() => {
-      loadAllData();
-    });
-    const unsubTables = db.subscribeToTableChanges(() => {
-      loadAllData();
-    });
-    const unsubOrders = db.subscribeToOrderChanges(() => {
-      loadAllData();
-    });
+    // TIẾT KIỆM BĂNG THÔNG SUPABASE (gói Free 5GB/tháng):
+    // - Mỗi loại sự kiện realtime chỉ tải lại ĐÚNG phần dữ liệu liên quan (không tải lại toàn bộ trang)
+    // - Đơn hàng & nhật ký kho chỉ tải phần HÔM QUA + HÔM NAY rồi ghép vào dữ liệu đang có
+    // - Trang Admin đang bị ẩn (tab khác / tắt màn hình) thì không tải, chỉ tải khi quay lại xem
+    const isAdmin = () => getCurrentUser()?.role === 'Admin';
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const vnDay = (offsetDays = 0) =>
+      new Date(Date.now() + offsetDays * DAY_MS).toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
 
+    const refreshRecentOrders = createCoalescedRefresher(async () => {
+      if (!isAdmin()) return;
+      const fromDay = vnDay(-1);
+      const toDay = vnDay(0);
+      const [fresh, expensesData] = await Promise.all([db.getOrdersForRange(fromDay, toDay), db.getExpenses()]);
+      // Khoảng thời gian mà getOrdersForRange vừa tải đầy đủ (có lề 1 ngày mỗi bên)
+      const winStart = new Date(`${fromDay}T00:00:00+07:00`).getTime() - DAY_MS;
+      const winEnd = new Date(`${toDay}T23:59:59.999+07:00`).getTime() + DAY_MS;
+      const inWindow = (d?: string | null) => {
+        if (!d) return false;
+        const t = new Date(d).getTime();
+        return t >= winStart && t <= winEnd;
+      };
+      const freshIds = new Set(fresh.orders.map((o: any) => o.id));
+      setOrders(prev => {
+        const kept = prev.filter(o => !freshIds.has(o.id) && !inWindow(o.created_at) && !inWindow(o.paid_at));
+        const keptIds = new Set(kept.map(o => o.id));
+        setAllOrderItems(prevItems => [
+          ...prevItems.filter(it => keptIds.has(it.order_id)),
+          ...fresh.items
+        ]);
+        return [...fresh.orders, ...kept];
+      });
+      setExpenses(expensesData);
+    }, 3000, 10000, { onlyWhenVisible: true });
+
+    const refreshInventory = createCoalescedRefresher(async () => {
+      if (!isAdmin()) return;
+      const sinceIso = new Date(`${vnDay(-1)}T00:00:00+07:00`).toISOString();
+      const sinceMs = new Date(sinceIso).getTime();
+      const [ingredientsData, freshLogs] = await Promise.all([db.getIngredients(), db.getInventoryLogs(sinceIso)]);
+      setIngredients(ingredientsData);
+      const freshIds = new Set(freshLogs.map((l: any) => l.id));
+      setInventoryLogs(prev => [
+        ...freshLogs,
+        ...prev.filter(l => !freshIds.has(l.id) && new Date(l.created_at).getTime() < sinceMs)
+      ]);
+    }, 5000, 20000, { onlyWhenVisible: true });
+
+    const refreshAttendance = createCoalescedRefresher(async () => {
+      if (!isAdmin()) return;
+      const [logs, leaves] = await Promise.all([db.getTimeLogs(), db.getLeaveRequests()]);
+      setTimeLogs(logs);
+      setLeaveRequests(leaves);
+    }, 2000, 8000, { onlyWhenVisible: true });
+
+    const refreshTables = createCoalescedRefresher(async () => {
+      if (!isAdmin()) return;
+      setTables(await db.getTables(true));
+    }, 2000, 8000, { onlyWhenVisible: true });
+
+    const unsubInv = db.subscribeToInventoryChanges(() => refreshInventory());
+    const unsubReport = db.subscribeToReportChanges(() => refreshRecentOrders());
+    const unsubTables = db.subscribeToTableChanges(() => refreshTables());
+    const unsubAtt = db.subscribeToAttendanceChanges(() => refreshAttendance());
+    const unsubOrders = db.subscribeToOrderChanges(() => refreshRecentOrders());
+
+    // Mở lại máy / quay lại tab / có mạng lại: làm mới dữ liệu gần đây (bù các sự kiện realtime bị lỡ lúc máy ngủ)
     let lastRefresh = 0;
     const handleWakeup = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         const now = Date.now();
         if (now - lastRefresh < 2500) return;
         lastRefresh = now;
-        loadAllData();
+        refreshRecentOrders();
+        refreshInventory();
+        refreshAttendance();
+        refreshTables();
       }
     };
 
@@ -336,9 +416,14 @@ export default function AdminPage() {
     }
 
     return () => {
+      refreshRecentOrders.cancel();
+      refreshInventory.cancel();
+      refreshAttendance.cancel();
+      refreshTables.cancel();
       unsubInv();
       unsubReport();
       unsubTables();
+      unsubAtt();
       unsubOrders();
       if (typeof window !== 'undefined') {
         window.removeEventListener('visibilitychange', handleWakeup);
@@ -354,6 +439,36 @@ export default function AdminPage() {
     return new Date(now.getFullYear(), now.getMonth(), 1).toLocaleDateString('en-CA');
   });
   const [repEndDate, setRepEndDate] = useState(() => new Date().toLocaleDateString('en-CA'));
+
+  // Khoảng ngày đang xem (dùng trong các lần tải lại ngầm từ realtime)
+  const repRangeRef = useRef({ start: repStartDate, end: repEndDate });
+  const isFirstRangeLoadRef = useRef(true);
+  useEffect(() => {
+    repRangeRef.current = { start: repStartDate, end: repEndDate };
+    // Lần đầu đã được loadAllData tải; các lần đổi ngày sau chỉ tải lại hóa đơn của khoảng ngày mới
+    if (isFirstRangeLoadRef.current) {
+      isFirstRangeLoadRef.current = false;
+      return;
+    }
+    if (!repStartDate || !repEndDate || repStartDate > repEndDate) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const rangeData = await db.getOrdersForRange(repStartDate, repEndDate);
+        if (!cancelled) {
+          setOrders(rangeData.orders);
+          setAllOrderItems(rangeData.items);
+        }
+      } catch (e) {
+        console.error('Lỗi tải hóa đơn theo khoảng ngày:', e);
+        if (!cancelled) toast.error('Không tải được hóa đơn của khoảng ngày này, vui lòng thử lại.');
+      }
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [repStartDate, repEndDate]);
 
   // Phân trang & xem chi tiết hóa đơn trong Báo cáo Doanh thu (Feature 2)
   const [repCurrentPage, setRepCurrentPage] = useState<number>(1);
@@ -436,6 +551,8 @@ export default function AdminPage() {
   const [invStartDate, setInvStartDate] = useState(() => new Date().toLocaleDateString('en-CA'));
   const [invEndDate, setInvEndDate] = useState(() => new Date().toLocaleDateString('en-CA'));
   const [invSearchQuery, setInvSearchQuery] = useState('');
+  // Đang nén lại toàn bộ ảnh món cũ (nút "Tối ưu ảnh cũ")
+  const [isOptimizingImages, setIsOptimizingImages] = useState(false);
 
   // Kiểm tra quyền Admin
   if (!loading && currentUser?.role !== 'Admin') {
@@ -469,16 +586,16 @@ export default function AdminPage() {
 
   // --- LÓGIC PHÊ DUYỆT ---
   const handleApproveTime = async (id: string, status: 'Đã duyệt' | 'Từ chối') => {
-    const isConfirmed = window.confirm(`Bạn có chắc chắn muốn ${status === 'Đã duyệt' ? 'CHẤP NHẬN' : 'TỪ CHỐI'} lượt chấm công này không?`);
+    const isConfirmed = window.confirm(`Bạn có chắc chắn muốn ${status === 'Đã duyệt' ? 'CHẤP NHẬN' : 'HỦY / TỪ CHỐI'} lượt chấm công này không?`);
     if (!isConfirmed) return;
     
     try {
       await db.approveTimeLog(id, status);
       confetti({ particleCount: 50, spread: 40 });
       loadAllData();
-      toast.success(`Đã cập nhật trạng thái chấm công thành: ${status}`);
+      toast.success(status === 'Đã duyệt' ? 'Đã phê duyệt chấm công thành công.' : 'Đã hủy / từ chối lượt chấm công.');
     } catch (e) {
-      toast.error('Không thể phê duyệt chấm công.');
+      toast.error('Không thể cập nhật chấm công.');
     }
   };
 
@@ -577,7 +694,11 @@ export default function AdminPage() {
         if (pendingIds.length === 0) { toast.info('Không có đơn nghỉ phép nào chờ duyệt.'); return; }
         await db.approveAllLeaveRequests(pendingIds, 'Đã duyệt');
       } else if (approvalSubTab === 'inventory') {
-        const pendingIds = inventoryLogs.filter(l => l.status === 'Chờ duyệt' && !l.note?.includes('hủy đơn')).map(l => l.id);
+        const isOrderCancelInventoryLog = (l: any) => {
+          const note = (l.note || l.ghi_chu || '').toLowerCase();
+          return note.includes('hủy đơn') || note.includes('đơn hủy') || note.includes('hoàn kho đơn');
+        };
+        const pendingIds = inventoryLogs.filter(l => l.status === 'Chờ duyệt' && !isOrderCancelInventoryLog(l)).map(l => l.id);
         if (pendingIds.length === 0) { toast.info('Không có đơn kho nào chờ duyệt.'); return; }
         await db.approveAllInventoryLogs(pendingIds, 'Đã duyệt');
       } else if (approvalSubTab === 'order_cancel') {
@@ -601,9 +722,12 @@ export default function AdminPage() {
     setEditingProduct(null);
     setProdName('');
     setProdPrice(0);
+    setProdTakeawayPrice(0);
+    setProdDineinPrice(0);
     setProdBaseCost(0);
     setProdCategoryId(categories[0]?.id || '');
     setProdImageUrl('');
+    setProdImageSizeKB(null);
     setProdStatus('Còn hàng');
     setProdRecipeList([]);
     setIsAddingNewCategory(false);
@@ -615,9 +739,12 @@ export default function AdminPage() {
     setEditingProduct(prod);
     setProdName(prod.name);
     setProdPrice(prod.price);
+    setProdTakeawayPrice(prod.takeaway_price ?? prod.price ?? 0);
+    setProdDineinPrice(prod.dinein_price ?? prod.price ?? 0);
     setProdBaseCost(prod.base_cost || 0);
     setProdCategoryId(prod.category_id);
     setProdImageUrl(prod.image_url || '');
+    setProdImageSizeKB(prod.image_url ? estimateBase64SizeKB(prod.image_url) : null);
     setProdStatus(prod.status);
     setIsAddingNewCategory(false);
     setNewCategoryName('');
@@ -660,23 +787,73 @@ export default function AdminPage() {
     }
   };
 
-  // Upload hình ảnh từ máy và chuyển sang DataURL
-  const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Upload hình ảnh từ máy và nén tự động sang WebP Base64 chuẩn hóa
+  const handleImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset file input để có thể chọn lại cùng file nếu muốn
+    e.target.value = '';
     if (!file) return;
-    if (file.size > 2 * 1024 * 1024) {
-      toast.error('Ảnh có kích thước quá lớn (> 2MB). Vui lòng chọn ảnh nhẹ hơn!');
+
+    setIsCompressingImage(true);
+    try {
+      // Tự động scale tối đa 400x400 và nén WebP (tự hạ chất lượng tới khi dưới ~40KB)
+      const result = await compressProductImage(file, 400, 0.82);
+      // Tải ảnh đã nén lên kho ảnh Supabase Storage -> bảng món chỉ lưu đường link, mọi máy tải ảnh nhanh
+      const uploadedUrl = await db.uploadProductImage(result.dataUrl);
+      setProdImageUrl(uploadedUrl || result.dataUrl);
+      setProdImageSizeKB(result.sizeKB);
+      toast.success(uploadedUrl
+        ? `Đã nén (~${result.sizeKB} KB) & tải ảnh lên kho ảnh! Nhớ bấm Lưu để áp dụng.`
+        : `Đã nén tối ưu ảnh (~${result.sizeKB} KB)! Nhớ bấm Lưu để áp dụng.`);
+    } catch (err: any) {
+      console.error(err);
+      toast.error(err.message || 'Không thể xử lý hình ảnh này!');
+    } finally {
+      setIsCompressingImage(false);
+    }
+  };
+
+  // Nén lại toàn bộ ảnh món cũ (ảnh lưu thẳng dạng base64 chưa nén, có ảnh nặng tới hơn 1MB)
+  // và chuyển sang kho ảnh Supabase Storage -> POS & điện thoại tải thực đơn nhanh, ảnh luôn hiển thị
+  const handleOptimizeAllImages = async () => {
+    const targets = products.filter(p => typeof p.image_url === 'string' && p.image_url.startsWith('data:image/'));
+    if (targets.length === 0) {
+      toast.info('Tất cả ảnh món đã được tối ưu!');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const base64 = event.target?.result as string;
-      if (base64) {
-        setProdImageUrl(base64);
-        toast.success('Đã tải ảnh lên thành công!');
+    if (!confirm(`Tối ưu lại ${targets.length} ảnh món đang lưu dạng nặng? (Ảnh chỉ được nén nhẹ hơn, hình món giữ nguyên)`)) return;
+
+    setIsOptimizingImages(true);
+    let done = 0;
+    let failed = 0;
+    try {
+      for (const prod of targets) {
+        try {
+          const original = prod.image_url as string;
+          const result = await recompressImageSource(original, 400);
+          const uploadedUrl = await db.uploadProductImage(result.dataUrl);
+          const newUrl = uploadedUrl || (result.dataUrl.length < original.length ? result.dataUrl : null);
+          if (newUrl) {
+            await db.updateProduct(prod.id, { image_url: newUrl });
+          }
+          done++;
+        } catch (err) {
+          console.error('Lỗi tối ưu ảnh món', prod.id, err);
+          failed++;
+        }
       }
-    };
-    reader.readAsDataURL(file);
+      toast.success(`Đã tối ưu ${done} ảnh món${failed ? `, ${failed} ảnh lỗi (giữ nguyên ảnh cũ)` : ''}!`);
+      await loadAllData();
+    } finally {
+      setIsOptimizingImages(false);
+    }
+  };
+
+  // Gỡ ảnh món ăn (quay về logo mặc định)
+  const handleRemoveImage = () => {
+    setProdImageUrl('');
+    setProdImageSizeKB(null);
+    toast.success('Đã gỡ ảnh món. Món sẽ dùng logo mặc định của quán!');
   };
 
   // Thêm nguyên liệu kho thông thường vào công thức món
@@ -790,7 +967,9 @@ export default function AdminPage() {
       toast.error('Vui lòng nhập tên đồ uống!');
       return;
     }
-    if (prodPrice <= 0) {
+    const takeaway = Number(prodTakeawayPrice || 0);
+    const dinein = Number(prodDineinPrice || 0);
+    if (takeaway <= 0 && dinein <= 0) {
       toast.error('Vui lòng nhập giá bán lớn hơn 0đ!');
       return;
     }
@@ -802,9 +981,13 @@ export default function AdminPage() {
     setSavingProduct(true);
     try {
       const cleanRecipes = flattenRecipeRows();
+      const finalTakeaway = takeaway > 0 ? takeaway : dinein;
+      const finalDinein = dinein > 0 ? dinein : takeaway;
       const productPayload = {
         name: prodName.trim(),
-        price: Number(prodPrice),
+        price: finalTakeaway,
+        takeaway_price: finalTakeaway,
+        dinein_price: finalDinein,
         category_id: prodCategoryId,
         image_url: prodImageUrl || '/logo.jpg',
         status: prodStatus,
@@ -1266,8 +1449,8 @@ export default function AdminPage() {
       }
       setIsStaffModalOpen(false);
       loadAllData();
-    } catch (err) {
-      toast.error('Lỗi lưu nhân viên.');
+    } catch (err: any) {
+      toast.error(`Lỗi lưu nhân viên: ${err?.message || 'không xác định'}`);
     }
   };
 
@@ -1306,6 +1489,8 @@ export default function AdminPage() {
   });
 
   const totalDiscount = paidOrders.reduce((sum, o) => sum + Number(o.discount || 0), 0);
+  // Tiền khách được giảm nhờ chương trình ưu đãi (đã trừ sẵn vào giá món, chỉ để theo dõi)
+  const totalPromoSavings = paidOrders.reduce((sum, o) => sum + getPromoSavings(o.order_items || []), 0);
   const grossRevenue = paidOrders.reduce((sum, o) => sum + Number(o.total_amount), 0) + totalDiscount;
   const actualRevenue = paidOrders.reduce((sum, o) => sum + Number(o.total_amount), 0);
   const totalCash = paidOrders.filter(o => o.payment_method === 'Tiền mặt').reduce((sum, o) => sum + Number(o.total_amount), 0);
@@ -1316,8 +1501,9 @@ export default function AdminPage() {
   const ingredientUsage: { [id: string]: number } = {};
 
   paidOrders.forEach(order => {
-    const items = allOrderItems.filter(item => item.order_id === order.id);
-    items.forEach(item => {
+    const matchedItems = allOrderItems.filter(item => item.order_id === order.id);
+    const items = matchedItems.length > 0 ? matchedItems : (order.order_items || []);
+    items.forEach((item: any) => {
       const prodRecipes = recipes.filter(r => r.product_id === item.product_id);
       if (prodRecipes.length > 0) {
         prodRecipes.forEach(r => {
@@ -1389,17 +1575,20 @@ export default function AdminPage() {
     morningTransfer: number;
     morningRestock: number;
     morningActual: number;
+    morningDiscount: number;
     morningNetCash: number;
     afternoonCount: number;
     afternoonCash: number;
     afternoonTransfer: number;
     afternoonRestock: number;
     afternoonActual: number;
+    afternoonDiscount: number;
     afternoonNetCash: number;
     totalRevenue: number;
     totalCash: number;
     totalTransfer: number;
     totalRestock: number;
+    totalDiscount: number;
     totalNetCash: number;
   }
 
@@ -1410,28 +1599,32 @@ export default function AdminPage() {
     if (!dailyReportDict[dStr]) {
       dailyReportDict[dStr] = {
         date: dStr,
-        morningCount: 0, morningCash: 0, morningTransfer: 0, morningRestock: 0, morningActual: 0, morningNetCash: 0,
-        afternoonCount: 0, afternoonCash: 0, afternoonTransfer: 0, afternoonRestock: 0, afternoonActual: 0, afternoonNetCash: 0,
-        totalRevenue: 0, totalCash: 0, totalTransfer: 0, totalRestock: 0, totalNetCash: 0
+        morningCount: 0, morningCash: 0, morningTransfer: 0, morningRestock: 0, morningActual: 0, morningDiscount: 0, morningNetCash: 0,
+        afternoonCount: 0, afternoonCash: 0, afternoonTransfer: 0, afternoonRestock: 0, afternoonActual: 0, afternoonDiscount: 0, afternoonNetCash: 0,
+        totalRevenue: 0, totalCash: 0, totalTransfer: 0, totalRestock: 0, totalDiscount: 0, totalNetCash: 0
       };
     }
     const day = dailyReportDict[dStr];
     const amt = Number(o.total_amount || 0);
+    const disc = Number(o.discount || 0);
     const isMorn = isMorningOrder(o.created_at);
     const isCash = o.payment_method === 'Tiền mặt';
 
     if (isMorn) {
       day.morningCount += 1;
       day.morningActual += amt;
+      day.morningDiscount += disc;
       if (isCash) day.morningCash += amt;
       else day.morningTransfer += amt;
     } else {
       day.afternoonCount += 1;
       day.afternoonActual += amt;
+      day.afternoonDiscount += disc;
       if (isCash) day.afternoonCash += amt;
       else day.afternoonTransfer += amt;
     }
     day.totalRevenue += amt;
+    day.totalDiscount += disc;
     if (isCash) day.totalCash += amt;
     else day.totalTransfer += amt;
   });
@@ -1441,9 +1634,9 @@ export default function AdminPage() {
     if (!dailyReportDict[dStr]) {
       dailyReportDict[dStr] = {
         date: dStr,
-        morningCount: 0, morningCash: 0, morningTransfer: 0, morningRestock: 0, morningActual: 0, morningNetCash: 0,
-        afternoonCount: 0, afternoonCash: 0, afternoonTransfer: 0, afternoonRestock: 0, afternoonActual: 0, afternoonNetCash: 0,
-        totalRevenue: 0, totalCash: 0, totalTransfer: 0, totalRestock: 0, totalNetCash: 0
+        morningCount: 0, morningCash: 0, morningTransfer: 0, morningRestock: 0, morningActual: 0, morningDiscount: 0, morningNetCash: 0,
+        afternoonCount: 0, afternoonCash: 0, afternoonTransfer: 0, afternoonRestock: 0, afternoonActual: 0, afternoonDiscount: 0, afternoonNetCash: 0,
+        totalRevenue: 0, totalCash: 0, totalTransfer: 0, totalRestock: 0, totalDiscount: 0, totalNetCash: 0
       };
     }
     const day = dailyReportDict[dStr];
@@ -1471,49 +1664,75 @@ export default function AdminPage() {
     return true;
   });
 
-  // --- Tính toán thống kê bán hàng Admin ---
-  const rangeOrderItems = allOrderItems.filter(item => paidOrders.some(o => o.id === item.order_id));
-  const salesMap: { [key: string]: { name: string; quantity: number; price: number; subtotal: number } } = {};
+  // --- Tính toán thống kê bán hàng Admin (Phân tách Tại quán & Mang đi) ---
+  const itemsFromOrders = paidOrders.flatMap(o => (o.order_items || []).map((it: any) => ({ ...it, order_id: o.id })));
+  const matchedFromAllItems = allOrderItems.filter(item => paidOrders.some(o => o.id === item.order_id));
+  const rangeOrderItems = itemsFromOrders.length > 0 ? itemsFromOrders : matchedFromAllItems;
+
+  const salesMap: { 
+    [key: string]: { 
+      id: string;
+      product_id: string;
+      name: string; 
+      baseName: string;
+      isTakeaway: boolean;
+      type: 'Tại quán' | 'Mang đi';
+      quantity: number; 
+      price: number; 
+      subtotal: number;
+    } 
+  } = {};
   
-  rangeOrderItems.forEach(item => {
+  rangeOrderItems.forEach((item: any) => {
     const prodId = item.product_id;
     const qty = Number(item.quantity || 0);
-    const price = Number(item.unit_price || item.products?.price || 0);
-    if (!salesMap[prodId]) {
-      salesMap[prodId] = {
-        name: item.products?.name || item.ten_san_pham || 'Sản phẩm',
+    const price = Number(item.unit_price || item.products?.price || item.price || 0);
+    const parentOrder = paidOrders.find(o => o.id === item.order_id);
+    const isTakeaway = parentOrder?.table_id === 'tb_mangve' || parentOrder?.tables?.table_name === 'Khách mang về';
+    const key = `${prodId}_${isTakeaway ? 'takeaway' : 'dinein'}`;
+    const rawName = item.products?.name || item.ten_san_pham || item.name || 'Sản phẩm';
+
+    if (!salesMap[key]) {
+      salesMap[key] = {
+        id: key,
+        product_id: prodId,
+        baseName: rawName,
+        name: isTakeaway ? `${rawName} (Mang đi)` : rawName,
+        isTakeaway,
+        type: isTakeaway ? 'Mang đi' : 'Tại quán',
         quantity: 0,
         price: price,
         subtotal: 0
       };
     }
-    salesMap[prodId].quantity += qty;
-    salesMap[prodId].subtotal += (qty * price);
+    salesMap[key].quantity += qty;
+    salesMap[key].subtotal += (Number(item.subtotal || item.thanh_tien) || (qty * price));
+    if (!salesMap[key].price && price) {
+      salesMap[key].price = price;
+    }
   });
 
-  const sortedSales = Object.values(salesMap).sort((a, b) => b.quantity - a.quantity);
+  const sortedSales = Object.values(salesMap).sort((a, b) => {
+    const nameCompare = a.baseName.localeCompare(b.baseName, 'vi', { sensitivity: 'base' });
+    if (nameCompare !== 0) return nameCompare;
+    return (a.isTakeaway ? 1 : 0) - (b.isTakeaway ? 1 : 0);
+  });
 
   let lyDen = 0;
   let lyTrang = 0;
   let lyHoaVan = 0;
   let lyTraTac = 0;
 
-  rangeOrderItems.forEach(item => {
-    const prodId = item.product_id;
+  rangeOrderItems.forEach((item: any) => {
     const qty = Number(item.quantity || 0);
-    const prodRecipes = recipes.filter(r => r.product_id === prodId);
-    
-    prodRecipes.forEach(r => {
-      if (r.ingredient_id === 'ing_lyden') {
-        lyDen += Number(r.quantity_needed || 0) * qty;
-      } else if (r.ingredient_id === 'ing_lytrang') {
-        lyTrang += Number(r.quantity_needed || 0) * qty;
-      } else if (r.ingredient_id === 'ing_lyhoavan') {
-        lyHoaVan += Number(r.quantity_needed || 0) * qty;
-      } else if (r.ingredient_id === 'ing_lytratac') {
-        lyTraTac += Number(r.quantity_needed || 0) * qty;
-      }
-    });
+
+    // Đếm ly đúng quy tắc trừ kho: chỉ món có ly trong công thức định lượng mới tính ly
+    // (ly nhân viên chọn được ưu tiên; món chọn "Không dùng ly" không tính)
+    const cup = resolveItemCupId(item.product_id, item.name || item.ten_san_pham, item.notes || item.ghi_chu, undefined, recipes);
+    if (cup === 'ing_lyden') lyDen += qty;
+    else if (cup === 'ing_lyhoavan') lyHoaVan += qty;
+    else if (cup === 'ing_lytrang') lyTrang += qty;
+    else if (cup === 'ing_lytratac') lyTraTac += qty;
   });
 
   const totalLy = lyDen + lyTrang + lyHoaVan + lyTraTac;
@@ -1664,9 +1883,14 @@ export default function AdminPage() {
     return notes.includes('[Chờ duyệt hủy]') && !notes.includes('[Admin đã duyệt hủy]') && !notes.includes('[Admin từ chối hủy]');
   };
 
+  const isOrderCancelInventoryLog = (l: any) => {
+    const note = (l.note || l.ghi_chu || '').toLowerCase();
+    return note.includes('hủy đơn') || note.includes('đơn hủy') || note.includes('hoàn kho đơn');
+  };
+
   const pendingTimeLogs = timeLogs.filter(l => l.status === 'Chờ duyệt');
   const pendingLeaveRequests = leaveRequests.filter(r => r.status === 'Chờ duyệt');
-  const pendingInventoryLogs = inventoryLogs.filter(l => l.status === 'Chờ duyệt' && !l.note?.includes('hủy đơn'));
+  const pendingInventoryLogs = inventoryLogs.filter(l => l.status === 'Chờ duyệt' && !isOrderCancelInventoryLog(l));
   const pendingCancelOrders = orders.filter(isOrderPendingCancel);
   const totalPendingCount = pendingTimeLogs.length + pendingLeaveRequests.length + pendingInventoryLogs.length + pendingCancelOrders.length;
 
@@ -1740,6 +1964,17 @@ export default function AdminPage() {
         >
           <Utensils className="w-4.5 h-4.5" />
           <span>Quản lý đồ uống</span>
+        </button>
+        <button
+          onClick={() => setAdminTab('promotions')}
+          className={`flex items-center space-x-2 px-4 py-3 rounded-2xl text-xs font-bold transition ${
+            adminTab === 'promotions'
+              ? 'bg-coffee-primary text-white shadow'
+              : 'text-coffee-medium hover:bg-coffee-light'
+          }`}
+        >
+          <Tag className="w-4.5 h-4.5" />
+          <span>Chương trình ưu đãi</span>
         </button>
         <button
           onClick={() => setAdminTab('staff')}
@@ -2140,7 +2375,7 @@ export default function AdminPage() {
           {/* DUYỆT NHẬP & KIỂM KHO (Loại trừ các dòng hoàn kho của đơn hủy) */}
           {approvalSubTab === 'inventory' && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {inventoryLogs.filter(l => l.status === 'Chờ duyệt' && !l.note?.includes('hủy đơn')).map((log) => (
+              {inventoryLogs.filter(l => l.status === 'Chờ duyệt' && !isOrderCancelInventoryLog(l)).map((log) => (
                 <div key={log.id} className="bg-white rounded-3xl p-6 border border-coffee-light shadow-sm flex flex-col justify-between space-y-4">
                   <div className="flex items-center justify-between border-b border-coffee-light pb-3">
                     <div className="flex items-center space-x-2">
@@ -2199,7 +2434,7 @@ export default function AdminPage() {
                 </div>
               ))}
 
-              {inventoryLogs.filter(l => l.status === 'Chờ duyệt' && !l.note?.includes('hủy đơn')).length === 0 && (
+              {inventoryLogs.filter(l => l.status === 'Chờ duyệt' && !isOrderCancelInventoryLog(l)).length === 0 && (
                 <div className="col-span-full bg-white rounded-3xl p-12 text-center border border-coffee-light text-coffee-medium text-xs space-y-2">
                   <CheckCircle2 className="w-10 h-10 text-green-500 mx-auto" />
                   <p className="font-bold">Tuyệt vời! Không còn đơn kho hoặc kiểm kho nào chờ duyệt</p>
@@ -2469,7 +2704,8 @@ export default function AdminPage() {
                       cash: morningCash,
                       transfer: morningTransfer,
                       restockCost: morningRestockCost,
-                      netCash: morningNetCash
+                      netCash: morningNetCash,
+                      discount: morningDiscount
                     },
                     afternoon: {
                       ordersCount: afternoonPaidOrders.length,
@@ -2477,7 +2713,8 @@ export default function AdminPage() {
                       cash: afternoonCash,
                       transfer: afternoonTransfer,
                       restockCost: afternoonRestockCost,
-                      netCash: afternoonNetCash
+                      netCash: afternoonNetCash,
+                      discount: afternoonDiscount
                     }
                   }
                 }, repStartDate, repEndDate)}
@@ -2497,7 +2734,8 @@ export default function AdminPage() {
                       cash: morningCash,
                       transfer: morningTransfer,
                       restockCost: morningRestockCost,
-                      netCash: morningNetCash
+                      netCash: morningNetCash,
+                      discount: morningDiscount
                     },
                     afternoon: {
                       ordersCount: afternoonPaidOrders.length,
@@ -2505,7 +2743,8 @@ export default function AdminPage() {
                       cash: afternoonCash,
                       transfer: afternoonTransfer,
                       restockCost: afternoonRestockCost,
-                      netCash: afternoonNetCash
+                      netCash: afternoonNetCash,
+                      discount: afternoonDiscount
                     }
                   }
                 }, repStartDate, repEndDate)}
@@ -2517,11 +2756,12 @@ export default function AdminPage() {
           </div>
 
           {/* Dashboard Metrics (Tài chính tổng quan) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
             <div className="bg-white p-5 rounded-3xl border border-coffee-light flex items-center justify-between shadow-sm">
               <div className="space-y-1.5">
                 <span className="text-[10px] font-bold text-coffee-medium uppercase tracking-wider">DOANH THU THUẦN</span>
                 <h4 className="font-black text-xl text-coffee-primary">{actualRevenue.toLocaleString('vi-VN')}đ</h4>
+                <p className="text-[10px] text-coffee-medium">Doanh thu gốc: <strong>{grossRevenue.toLocaleString('vi-VN')}đ</strong></p>
               </div>
               <div className="p-3 bg-green-50 rounded-2xl text-green-700">
                 <DollarSign className="w-6 h-6" />
@@ -2530,8 +2770,29 @@ export default function AdminPage() {
 
             <div className="bg-white p-5 rounded-3xl border border-coffee-light flex items-center justify-between shadow-sm">
               <div className="space-y-1.5">
+                <span className="text-[10px] font-bold text-red-600 uppercase tracking-wider">TỔNG GIẢM GIÁ</span>
+                <h4 className="font-black text-xl text-red-600">
+                  {totalDiscount > 0 ? `-${totalDiscount.toLocaleString('vi-VN')}đ` : '0đ'}
+                </h4>
+                <p className="text-[10px] text-coffee-medium">
+                  {grossRevenue > 0 && totalDiscount > 0 ? `Chiếm ${((totalDiscount / grossRevenue) * 100).toFixed(1)}% doanh thu gốc` : 'Không có chiết khấu'}
+                </p>
+                {totalPromoSavings > 0 && (
+                  <p className="text-[10px] font-bold text-rose-600">
+                    Ưu đãi chương trình: -{totalPromoSavings.toLocaleString('vi-VN')}đ (đã trừ trong giá món)
+                  </p>
+                )}
+              </div>
+              <div className="p-3 bg-red-50 rounded-2xl text-red-700">
+                <Tag className="w-6 h-6" />
+              </div>
+            </div>
+
+            <div className="bg-white p-5 rounded-3xl border border-coffee-light flex items-center justify-between shadow-sm">
+              <div className="space-y-1.5">
                 <span className="text-[10px] font-bold text-coffee-medium uppercase tracking-wider">TỔNG GIÁ VỐN (COGS)</span>
                 <h4 className="font-black text-xl text-amber-700">{totalCOGS.toLocaleString('vi-VN')}đ</h4>
+                <p className="text-[10px] text-coffee-medium">Định lượng nguyên liệu</p>
               </div>
               <div className="p-3 bg-amber-50 rounded-2xl text-amber-700">
                 <TrendingUp className="w-6 h-6 rotate-180" />
@@ -2542,6 +2803,7 @@ export default function AdminPage() {
               <div className="space-y-1.5">
                 <span className="text-[10px] font-bold text-coffee-medium uppercase tracking-wider">LỢI NHUẬN GỘP</span>
                 <h4 className="font-black text-xl text-emerald-700">{(actualRevenue - totalCOGS).toLocaleString('vi-VN')}đ</h4>
+                <p className="text-[10px] text-coffee-medium">Doanh thu thuần - COGS</p>
               </div>
               <div className="p-3 bg-emerald-50 rounded-2xl text-emerald-700">
                 <ShieldCheck className="w-6 h-6" />
@@ -2552,6 +2814,7 @@ export default function AdminPage() {
               <div className="space-y-1.5">
                 <span className="text-[10px] font-bold text-coffee-medium uppercase tracking-wider">CHI PHÍ VẬN HÀNH</span>
                 <h4 className="font-black text-xl text-red-600">-{totalExpenses.toLocaleString('vi-VN')}đ</h4>
+                <p className="text-[10px] text-coffee-medium">{rangeExpenses.length} khoản chi ngoài</p>
               </div>
               <div className="p-3 bg-red-50 rounded-2xl text-red-700">
                 <TrendingUp className="w-6 h-6 rotate-180" />
@@ -2564,6 +2827,7 @@ export default function AdminPage() {
                 <h4 className={`font-black text-xl ${netProfit >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
                   {netProfit.toLocaleString('vi-VN')}đ
                 </h4>
+                <p className="text-[10px] text-coffee-medium">Lãi thực tế sau chi phí</p>
               </div>
               <div className={`p-3 rounded-2xl ${netProfit >= 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-600'}`}>
                 <ShieldCheck className="w-6 h-6" />
@@ -2631,6 +2895,16 @@ export default function AdminPage() {
                     </span>
                     <span className="font-extrabold text-blue-900">
                       {morningTransfer.toLocaleString('vi-VN')}đ ({morningActual > 0 ? Math.round((morningTransfer / morningActual) * 100) : 0}%)
+                    </span>
+                  </div>
+
+                  <div className="flex justify-between items-center text-xs">
+                    <span className="font-bold text-coffee-dark flex items-center gap-1.5">
+                      <span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block"></span>
+                      🏷️ Tổng giảm giá:
+                    </span>
+                    <span className="font-extrabold text-red-600">
+                      {morningDiscount > 0 ? `-${morningDiscount.toLocaleString('vi-VN')}đ` : '0đ'}
                     </span>
                   </div>
 
@@ -2724,6 +2998,16 @@ export default function AdminPage() {
                     </span>
                   </div>
 
+                  <div className="flex justify-between items-center text-xs">
+                    <span className="font-bold text-coffee-dark flex items-center gap-1.5">
+                      <span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block"></span>
+                      🏷️ Tổng giảm giá:
+                    </span>
+                    <span className="font-extrabold text-red-600">
+                      {afternoonDiscount > 0 ? `-${afternoonDiscount.toLocaleString('vi-VN')}đ` : '0đ'}
+                    </span>
+                  </div>
+
                   {/* Progress Bar Phân Bổ */}
                   <div className="w-full bg-indigo-100/60 h-2.5 rounded-full overflow-hidden flex">
                     <div 
@@ -2797,7 +3081,7 @@ export default function AdminPage() {
                       <th className="py-2.5 px-3 text-center bg-indigo-50/70 text-indigo-900 border-l border-indigo-200/50" colSpan={3}>
                         🌙 CA CHIỀU (16:00-21:00)
                       </th>
-                      <th className="py-2.5 px-3 text-right border-l border-coffee-light rounded-r-xl bg-green-50/50 text-green-900" colSpan={2}>
+                      <th className="py-2.5 px-3 text-right border-l border-coffee-light rounded-r-xl bg-green-50/50 text-green-900" colSpan={3}>
                         TỔNG NGÀY
                       </th>
                     </tr>
@@ -2812,6 +3096,7 @@ export default function AdminPage() {
                       <th className="py-2 px-2 text-right bg-indigo-50/30 text-indigo-800">Tiền mặt</th>
                       <th className="py-2 px-2 text-right bg-indigo-50/30 text-blue-700">Chuyển khoản</th>
                       {/* Tổng ngày */}
+                      <th className="py-2 px-2 text-right bg-green-50/20 text-red-600 font-extrabold">Giảm giá</th>
                       <th className="py-2 px-2 text-right bg-green-50/20 text-coffee-dark font-extrabold">Tổng DT</th>
                       <th className="py-2 px-3 text-right bg-green-50/20 text-emerald-800 font-extrabold">TM Két Ngày</th>
                     </tr>
@@ -2845,6 +3130,9 @@ export default function AdminPage() {
                           {row.afternoonTransfer > 0 ? `${row.afternoonTransfer.toLocaleString('vi-VN')}đ` : '-'}
                         </td>
                         {/* Tổng ngày */}
+                        <td className="py-2.5 px-2 text-right font-semibold text-red-600 font-mono bg-green-50/10">
+                          {row.totalDiscount > 0 ? `-${row.totalDiscount.toLocaleString('vi-VN')}đ` : '-'}
+                        </td>
                         <td className="py-2.5 px-2 text-right font-black text-coffee-primary font-mono bg-green-50/20">
                           {row.totalRevenue.toLocaleString('vi-VN')}đ
                         </td>
@@ -2856,7 +3144,7 @@ export default function AdminPage() {
 
                     {dailyReportRows.length === 0 && (
                       <tr>
-                        <td colSpan={9} className="py-6 text-center text-coffee-medium/60 italic">
+                        <td colSpan={10} className="py-6 text-center text-coffee-medium/60 italic">
                           Không có dữ liệu giao dịch trong khoảng thời gian này.
                         </td>
                       </tr>
@@ -2875,6 +3163,9 @@ export default function AdminPage() {
                         <td className="py-3 px-2 text-right text-indigo-800 font-mono">{afternoonCash.toLocaleString('vi-VN')}đ</td>
                         <td className="py-3 px-2 text-right text-blue-700 font-mono">{afternoonTransfer.toLocaleString('vi-VN')}đ</td>
                         {/* Tổng Ngày */}
+                        <td className="py-3 px-2 text-right text-red-600 font-mono">
+                          {totalDiscount > 0 ? `-${totalDiscount.toLocaleString('vi-VN')}đ` : '0đ'}
+                        </td>
                         <td className="py-3 px-2 text-right text-coffee-primary font-mono">{actualRevenue.toLocaleString('vi-VN')}đ</td>
                         <td className="py-3 px-3 text-right text-emerald-800 font-mono">
                           {Math.max(0, totalCash - totalRestockCosts).toLocaleString('vi-VN')}đ
@@ -3018,6 +3309,7 @@ export default function AdminPage() {
                           <th className="py-2">Thời gian & Ca</th>
                           <th className="py-2">Bàn</th>
                           <th className="py-2">Thanh toán</th>
+                          <th className="py-2 text-right">Giảm giá</th>
                           <th className="py-2 text-right">Tổng tiền</th>
                         </tr>
                       </thead>
@@ -3059,13 +3351,16 @@ export default function AdminPage() {
                                     {order.payment_method}
                                   </span>
                                 </td>
+                                <td className="py-2.5 text-right font-medium text-red-600 font-mono">
+                                  {Number(order.discount || 0) > 0 ? `-${Number(order.discount).toLocaleString('vi-VN')}đ` : '-'}
+                                </td>
                                 <td className="py-2.5 text-right font-extrabold text-coffee-primary font-mono">{Number(order.total_amount || 0).toLocaleString('vi-VN')}đ</td>
                               </tr>
 
                               {/* Hàng mở rộng chi tiết món ăn */}
                               {isExpanded && (
                                 <tr>
-                                  <td colSpan={5} className="p-0 border-b border-coffee-light bg-[#FAF6F0]/30">
+                                  <td colSpan={6} className="p-0 border-b border-coffee-light bg-[#FAF6F0]/30">
                                     <div className="p-4 m-2 rounded-2xl bg-white border border-coffee-light/60 space-y-3 shadow-xs">
                                       <div className="flex justify-between items-center text-xs border-b border-coffee-light/40 pb-2">
                                         <span className="font-bold text-coffee-dark uppercase tracking-wider text-[10px]">
@@ -3124,7 +3419,7 @@ export default function AdminPage() {
 
                         {filteredPaidOrders.length === 0 && (
                           <tr>
-                            <td colSpan={5} className="py-6 text-center text-coffee-medium/60 italic">
+                            <td colSpan={6} className="py-6 text-center text-coffee-medium/60 italic">
                               Không tìm thấy đơn hàng nào phù hợp với bộ lọc hiện tại.
                             </td>
                           </tr>
@@ -3214,137 +3509,230 @@ export default function AdminPage() {
       )}
 
       {/* 2.5. TAB BÁO CÁO BÁN HÀNG (SẢN PHẨM & LY) */}
-      {adminTab === 'sales' && (
-        <div className="space-y-6">
-          {/* Bộ lọc khoảng ngày */}
-          <div className="bg-white p-5 rounded-3xl border border-coffee-light flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-            <div className="flex flex-wrap items-center gap-3.5 text-xs">
-              <div className="flex items-center space-x-2">
-                <span className="font-bold text-coffee-medium">Từ ngày:</span>
-                <input
-                  type="date"
-                  value={repStartDate}
-                  onChange={(e) => setRepStartDate(e.target.value)}
-                  className="h-10 px-3 bg-[#FAF6F0] rounded-xl border-none focus:ring-1 focus:ring-coffee-primary font-bold text-coffee-dark"
-                />
+      {adminTab === 'sales' && (() => {
+        const filteredSales = sortedSales.filter((item: any) => {
+          if (salesTypeTab === 'all') return true;
+          if (salesTypeTab === 'takeaway') return item.isTakeaway;
+          return !item.isTakeaway;
+        });
+        const totalFilteredQty = filteredSales.reduce((acc: number, item: any) => acc + item.quantity, 0);
+        const totalFilteredRevenue = filteredSales.reduce((acc: number, item: any) => acc + item.subtotal, 0);
+
+        return (
+          <div className="space-y-6">
+            {/* Bộ lọc khoảng ngày & Phân loại hình thức */}
+            <div className="bg-white p-5 rounded-3xl border border-coffee-light flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-sm">
+              <div className="flex flex-wrap items-center gap-3.5 text-xs">
+                <div className="flex items-center space-x-2">
+                  <span className="font-bold text-coffee-medium">Từ ngày:</span>
+                  <input
+                    type="date"
+                    value={repStartDate}
+                    onChange={(e) => setRepStartDate(e.target.value)}
+                    className="h-10 px-3 bg-[#FAF6F0] rounded-xl border-none focus:ring-1 focus:ring-coffee-primary font-bold text-coffee-dark"
+                  />
+                </div>
+                <div className="flex items-center space-x-2">
+                  <span className="font-bold text-coffee-medium">Đến ngày:</span>
+                  <input
+                    type="date"
+                    value={repEndDate}
+                    onChange={(e) => setRepEndDate(e.target.value)}
+                    className="h-10 px-3 bg-[#FAF6F0] rounded-xl border-none focus:ring-1 focus:ring-coffee-primary font-bold text-coffee-dark"
+                  />
+                </div>
               </div>
-              <div className="flex items-center space-x-2">
-                <span className="font-bold text-coffee-medium">Đến ngày:</span>
-                <input
-                  type="date"
-                  value={repEndDate}
-                  onChange={(e) => setRepEndDate(e.target.value)}
-                  className="h-10 px-3 bg-[#FAF6F0] rounded-xl border-none focus:ring-1 focus:ring-coffee-primary font-bold text-coffee-dark"
-                />
+
+              {/* Tabs Lọc: Tất cả món / Tại quán / Mang đi */}
+              <div className="flex flex-wrap items-center gap-2 bg-[#FAF6F0] p-1.5 rounded-2xl border border-coffee-light/60">
+                <button
+                  onClick={() => setSalesTypeTab('all')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer flex items-center space-x-1.5 ${
+                    salesTypeTab === 'all'
+                      ? 'bg-coffee-primary text-white shadow-sm'
+                      : 'text-coffee-medium hover:text-coffee-dark hover:bg-white/60'
+                  }`}
+                >
+                  <span>🌟 Tất cả món</span>
+                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                    salesTypeTab === 'all' ? 'bg-white/20 text-white' : 'bg-coffee-light/40 text-coffee-dark'
+                  }`}>
+                    {sortedSales.length}
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setSalesTypeTab('dinein')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer flex items-center space-x-1.5 ${
+                    salesTypeTab === 'dinein'
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-blue-800 hover:bg-blue-100/60'
+                  }`}
+                >
+                  <span>🪑 Tại quán</span>
+                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                    salesTypeTab === 'dinein' ? 'bg-white/20 text-white' : 'bg-blue-200/70 text-blue-900'
+                  }`}>
+                    {sortedSales.filter((i: any) => !i.isTakeaway).length}
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setSalesTypeTab('takeaway')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer flex items-center space-x-1.5 ${
+                    salesTypeTab === 'takeaway'
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : 'text-amber-800 hover:bg-amber-100/60'
+                  }`}
+                >
+                  <span>🛵 Mang đi</span>
+                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                    salesTypeTab === 'takeaway' ? 'bg-white/20 text-white' : 'bg-amber-200/70 text-amber-900'
+                  }`}>
+                    {sortedSales.filter((i: any) => i.isTakeaway).length}
+                  </span>
+                </button>
               </div>
             </div>
-            <div className="text-xs text-coffee-medium">
-              Tổng số món ăn bán ra: <strong>{sortedSales.reduce((acc: number, item: any) => acc + item.quantity, 0)} ly</strong>.
-            </div>
-          </div>
 
-          {/* Header Báo Cáo Bán Hàng */}
-          <div className="bg-white p-5 rounded-3xl border border-coffee-light flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-            <div>
-              <h3 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider">🛍️ Báo cáo Bán hàng & Sử dụng ly</h3>
-              <p className="text-xs text-coffee-medium mt-1">Thống kê chi tiết các món ăn và các loại ly xuất bán từ <strong>{new Date(repStartDate).toLocaleDateString('vi-VN')}</strong> đến <strong>{new Date(repEndDate).toLocaleDateString('vi-VN')}</strong>.</p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                onClick={() => exportProductSalesToExcel({
-                  totalLy, lyDen, lyTrang, lyHoaVan, lyTraTac, sortedSales
-                }, repStartDate, repEndDate)}
-                className="px-3.5 py-2.5 bg-green-50 hover:bg-green-100 text-green-700 text-xs font-bold rounded-xl transition border border-green-200 flex items-center space-x-1.5 shadow-sm"
-              >
-                📊 <span>Xuất Excel Bán Hàng</span>
-              </button>
-              <button
-                onClick={() => exportProductSalesToPDF({
-                  totalLy, lyDen, lyTrang, lyHoaVan, lyTraTac, sortedSales
-                }, repStartDate, repEndDate)}
-                className="px-3.5 py-2.5 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold rounded-xl transition border border-red-200 flex items-center space-x-1.5 shadow-sm"
-              >
-                📄 <span>Xuất PDF Bán Hàng</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Grid Thống Kê Các Loại Ly */}
-          <div className="bg-white p-6 rounded-3xl border border-coffee-light shadow-sm space-y-4">
-            <h4 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider flex items-center justify-between border-b border-coffee-light pb-2.5">
-              <span>🥤 Thống kê các loại ly đã sử dụng</span>
-              <span className="text-xs text-coffee-medium">Tổng số: <strong>{totalLy} ly</strong></span>
-            </h4>
-
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 bg-[#FAF6F0] p-5 rounded-2xl border border-coffee-light/60">
-              <div className="text-center space-y-1">
-                <span className="text-[10px] text-coffee-medium uppercase font-bold block">Tổng số ly</span>
-                <span className="font-black text-xl text-coffee-primary">{totalLy}</span>
+            {/* Header Báo Cáo Bán Hàng */}
+            <div className="bg-white p-5 rounded-3xl border border-coffee-light flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+              <div>
+                <h3 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider">🛍️ Báo cáo Bán hàng & Sử dụng ly</h3>
+                <p className="text-xs text-coffee-medium mt-1">Thống kê chi tiết từng dòng món ăn Tại quán và Mang đi từ <strong>{new Date(repStartDate).toLocaleDateString('vi-VN')}</strong> đến <strong>{new Date(repEndDate).toLocaleDateString('vi-VN')}</strong>.</p>
               </div>
-              <div className="text-center space-y-1 border-l border-coffee-light/60">
-                <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Đen AVA</span>
-                <span className="font-black text-xl text-coffee-dark">{lyDen}</span>
-              </div>
-              <div className="text-center space-y-1 border-l border-coffee-light/60">
-                <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Trắng AVA</span>
-                <span className="font-black text-xl text-coffee-dark">{lyTrang}</span>
-              </div>
-              <div className="text-center space-y-1 border-l border-coffee-light/60">
-                <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Hoa Văn</span>
-                <span className="font-black text-xl text-coffee-dark">{lyHoaVan}</span>
-              </div>
-              <div className="text-center space-y-1 border-l border-coffee-light/60">
-                <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Trà Tắc</span>
-                <span className="font-black text-xl text-coffee-dark">{lyTraTac}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={() => exportProductSalesToExcel({
+                    totalLy, lyDen, lyTrang, lyHoaVan, lyTraTac, sortedSales: filteredSales
+                  }, repStartDate, repEndDate)}
+                  className="px-3.5 py-2.5 bg-green-50 hover:bg-green-100 text-green-700 text-xs font-bold rounded-xl transition border border-green-200 flex items-center space-x-1.5 shadow-sm"
+                >
+                  📊 <span>Xuất Excel Bán Hàng</span>
+                </button>
+                <button
+                  onClick={() => exportProductSalesToPDF({
+                    totalLy, lyDen, lyTrang, lyHoaVan, lyTraTac, sortedSales: filteredSales
+                  }, repStartDate, repEndDate)}
+                  className="px-3.5 py-2.5 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold rounded-xl transition border border-red-200 flex items-center space-x-1.5 shadow-sm"
+                >
+                  📄 <span>Xuất PDF Bán Hàng</span>
+                </button>
               </div>
             </div>
-          </div>
 
-          {/* Bảng liệt kê chi tiết các món ăn bán chạy nhất */}
-          <div className="bg-white p-6 rounded-3xl border border-coffee-light shadow-sm space-y-4">
-            <h4 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider border-b border-coffee-light pb-2.5">
-              📋 Danh sách món ăn bán ra (Xếp theo số lượng giảm dần)
-            </h4>
+            {/* Grid Thống Kê Các Loại Ly */}
+            <div className="bg-white p-6 rounded-3xl border border-coffee-light shadow-sm space-y-4">
+              <h4 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider flex items-center justify-between border-b border-coffee-light pb-2.5">
+                <span>🥤 Thống kê các loại ly đã sử dụng</span>
+                <span className="text-xs text-coffee-medium">Tổng số: <strong>{totalLy} ly</strong></span>
+              </h4>
 
-            {sortedSales.length === 0 ? (
-              <p className="text-xs text-coffee-medium/70 italic text-center py-8">Không có dữ liệu món ăn bán ra trong khoảng thời gian này.</p>
-            ) : (
-              <div className="overflow-x-auto border border-coffee-light rounded-2xl bg-white shadow-sm">
-                <table className="w-full text-xs text-left min-w-[500px]">
-                  <thead>
-                    <tr className="bg-[#FAF6F0] text-coffee-medium font-bold border-b border-coffee-light/60 uppercase tracking-wider text-[10px] whitespace-nowrap">
-                      <th className="p-3.5 w-12 text-center">STT</th>
-                      <th className="p-3.5">Tên món</th>
-                      <th className="p-3.5 text-center">Số lượng</th>
-                      <th className="p-3.5 text-right">Đơn giá</th>
-                      <th className="p-3.5 text-right">Thành tiền</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-coffee-light/50">
-                    {sortedSales.map((item: any, idx: number) => (
-                      <tr key={idx} className="hover:bg-[#FAF6F0]/20 transition whitespace-nowrap">
-                        <td className="p-3.5 text-center text-coffee-medium font-bold">{idx + 1}</td>
-                        <td className="p-3.5 font-extrabold text-coffee-dark">{item.name}</td>
-                        <td className="p-3.5 text-center">
-                          <span className="font-extrabold text-coffee-primary bg-coffee-accent/25 px-2.5 py-0.5 rounded-lg text-[11px] whitespace-nowrap">
-                            {item.quantity} ly
-                          </span>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 bg-[#FAF6F0] p-5 rounded-2xl border border-coffee-light/60">
+                <div className="text-center space-y-1">
+                  <span className="text-[10px] text-coffee-medium uppercase font-bold block">Tổng số ly</span>
+                  <span className="font-black text-xl text-coffee-primary">{totalLy}</span>
+                </div>
+                <div className="text-center space-y-1 border-l border-coffee-light/60">
+                  <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Đen AVA</span>
+                  <span className="font-black text-xl text-coffee-dark">{lyDen}</span>
+                </div>
+                <div className="text-center space-y-1 border-l border-coffee-light/60">
+                  <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Trắng AVA</span>
+                  <span className="font-black text-xl text-coffee-dark">{lyTrang}</span>
+                </div>
+                <div className="text-center space-y-1 border-l border-coffee-light/60">
+                  <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Hoa Văn</span>
+                  <span className="font-black text-xl text-coffee-dark">{lyHoaVan}</span>
+                </div>
+                <div className="text-center space-y-1 border-l border-coffee-light/60">
+                  <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Trà Tắc</span>
+                  <span className="font-black text-xl text-coffee-dark">{lyTraTac}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Bảng liệt kê chi tiết các món ăn bán ra (Phân tách Tại quán / Mang đi) */}
+            <div className="bg-white p-6 rounded-3xl border border-coffee-light shadow-sm space-y-4">
+              <div className="flex items-center justify-between border-b border-coffee-light pb-2.5">
+                <h4 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider">
+                  📋 Danh sách món ăn bán ra ({salesTypeTab === 'all' ? 'Tất cả' : salesTypeTab === 'takeaway' ? 'Mang đi' : 'Tại quán'})
+                </h4>
+                <span className="text-xs font-bold text-coffee-medium">
+                  {totalFilteredQty} ly • <strong className="text-coffee-primary">{totalFilteredRevenue.toLocaleString('vi-VN')}đ</strong>
+                </span>
+              </div>
+
+              {filteredSales.length === 0 ? (
+                <p className="text-xs text-coffee-medium/70 italic text-center py-8">Không có dữ liệu món ăn bán ra trong nhóm này.</p>
+              ) : (
+                <div className="overflow-x-auto border border-coffee-light rounded-2xl bg-white shadow-sm">
+                  <table className="w-full text-xs text-left min-w-[550px]">
+                    <thead>
+                      <tr className="bg-[#FAF6F0] text-coffee-medium font-bold border-b border-coffee-light/60 uppercase tracking-wider text-[10px] whitespace-nowrap">
+                        <th className="p-3.5 w-12 text-center">STT</th>
+                        <th className="p-3.5">Tên món</th>
+                        <th className="p-3.5 text-center">Hình thức</th>
+                        <th className="p-3.5 text-center">Số lượng</th>
+                        <th className="p-3.5 text-right">Đơn giá</th>
+                        <th className="p-3.5 text-right">Thành tiền</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-coffee-light/50">
+                      {filteredSales.map((item: any, idx: number) => (
+                        <tr key={item.id || idx} className="hover:bg-[#FAF6F0]/20 transition whitespace-nowrap">
+                          <td className="p-3.5 text-center text-coffee-medium font-bold">{idx + 1}</td>
+                          <td className="p-3.5 font-extrabold text-coffee-dark">
+                            <span>{item.name}</span>
+                          </td>
+                          <td className="p-3.5 text-center">
+                            {item.isTakeaway ? (
+                              <span className="inline-flex items-center gap-1 font-bold text-amber-700 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-lg text-[10px]">
+                                🛵 Mang đi
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 font-bold text-blue-700 bg-blue-50 border border-blue-200/80 px-2 py-0.5 rounded-lg text-[10px]">
+                                🪑 Tại quán
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3.5 text-center">
+                            <span className="font-extrabold text-coffee-primary bg-coffee-accent/25 px-2.5 py-0.5 rounded-lg text-[11px] whitespace-nowrap">
+                              {item.quantity} ly
+                            </span>
+                          </td>
+                          <td className="p-3.5 text-right font-medium text-coffee-medium">
+                            {item.price.toLocaleString('vi-VN')}đ
+                          </td>
+                          <td className="p-3.5 text-right font-black text-coffee-primary">
+                            {item.subtotal.toLocaleString('vi-VN')}đ
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="bg-[#FAF6F0]/80 font-bold border-t-2 border-coffee-light text-coffee-dark text-xs">
+                        <td colSpan={3} className="p-3.5 uppercase tracking-wider text-coffee-medium">
+                          TỔNG CỘNG ({salesTypeTab === 'all' ? 'TẤT CẢ MÓN' : salesTypeTab === 'takeaway' ? 'MANG ĐI' : 'TẠI QUÁN'}):
                         </td>
-                        <td className="p-3.5 text-right font-medium text-coffee-medium">
-                          {item.price.toLocaleString('vi-VN')}đ
+                        <td className="p-3.5 text-center font-black text-coffee-primary text-sm">
+                          {totalFilteredQty} ly
                         </td>
-                        <td className="p-3.5 text-right font-black text-coffee-primary">
-                          {item.subtotal.toLocaleString('vi-VN')}đ
+                        <td className="p-3.5 text-right text-coffee-medium">
+                          -
+                        </td>
+                        <td className="p-3.5 text-right font-black text-coffee-primary text-sm">
+                          {totalFilteredRevenue.toLocaleString('vi-VN')}đ
                         </td>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    </tfoot>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 2.5 TAB BÁO CÁO KHO THEO KHOẢNG NGÀY */}
       {adminTab === 'inventory' && (
@@ -3677,91 +4065,180 @@ export default function AdminPage() {
       )}
 
       {/* 3. TAB QUẢN LÝ THỰC ĐƠN */}
-      {adminTab === 'products' && (
-        <div className="space-y-6">
-          <div className="bg-white p-6 rounded-3xl shadow-sm border border-coffee-light flex items-center justify-between">
-            <div className="space-y-1">
-              <h3 className="font-extrabold text-lg text-coffee-dark">Danh Sách Đồ Uống</h3>
-              <p className="text-xs text-coffee-medium">Cập nhật giá bán, trạng thái còn hàng/hết hàng và thêm đồ uống mới.</p>
-            </div>
-            <button
-              onClick={openAddProduct}
-              className="px-4 py-2.5 bg-coffee-primary hover:bg-coffee-dark text-white font-bold text-xs rounded-2xl transition flex items-center space-x-1.5 shadow"
-            >
-              <Plus className="w-4 h-4 text-coffee-accent" />
-              <span>Thêm đồ uống</span>
-            </button>
-          </div>
+      {adminTab === 'products' && (() => {
+        const q = prodSearchQuery.trim().toLowerCase();
+        const filteredAdminProducts = products.filter(prod => {
+          const matchesSearch = !q || prod.name.toLowerCase().includes(q) || prod.id.toLowerCase().includes(q);
+          const matchesCat = prodSelectedCategory === 'all' || prod.category_id === prodSelectedCategory;
+          return matchesSearch && matchesCat;
+        });
 
-          {/* Grid hiển thị sản phẩm */}
-          <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 md:gap-6">
-            {products.map((prod) => (
-              <div key={prod.id} className="bg-white rounded-3xl overflow-hidden border border-coffee-light flex flex-col shadow-sm">
-                <div className="relative h-28 sm:h-40 bg-coffee-light">
-                  {prod.image_url ? (
-                    <img 
-                      src={prod.image_url} 
-                      alt={prod.name} 
-                      className="w-full h-full object-cover" 
-                      onError={(e) => {
-                        (e.target as HTMLImageElement).src = '/logo.jpg';
-                      }}
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-coffee-medium">
-                      <Clock className="w-8 h-8 sm:w-12 sm:h-12" />
-                    </div>
-                  )}
-                  <span className={`absolute top-2 right-2 sm:top-3 sm:right-3 text-[8px] sm:text-[9px] font-bold px-1.5 py-0.5 rounded-full uppercase ${
-                    prod.status === 'Còn hàng' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'
-                  }`}>
-                    {prod.status}
-                  </span>
-                </div>
-
-                <div className="p-3 sm:p-4 flex-1 flex flex-col justify-between space-y-2.5">
-                  <div>
-                    <h4 className="font-extrabold text-coffee-dark text-xs sm:text-sm line-clamp-2 leading-tight">{prod.name}</h4>
-                    <p className="text-[10px] text-coffee-medium mt-0.5">
-                      Danh mục: <strong>{categories.find(c => c.id === prod.category_id)?.name || 'Khác'}</strong>
-                    </p>
-                  </div>
-
-                  <div className="text-[10px] sm:text-xs space-y-1">
-                    <p className="flex justify-between">
-                      <span className="text-coffee-medium">Giá vốn:</span>
-                      <strong className="text-coffee-medium">{(prod.cost_price || 0).toLocaleString('vi-VN')}đ</strong>
-                    </p>
-                    <p className="flex justify-between">
-                      <span className="text-coffee-medium">Giá bán:</span>
-                      <strong className="text-coffee-primary">{prod.price.toLocaleString('vi-VN')}đ</strong>
-                    </p>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-coffee-light/50">
-                    <button
-                      onClick={() => openEditProduct(prod)}
-                      className="py-1.5 bg-[#FAF6F0] hover:bg-coffee-accent text-coffee-primary text-[10px] sm:text-xs font-bold rounded-xl transition flex items-center justify-center space-x-0.5 sm:space-x-1"
-                    >
-                      <Edit className="w-3.5 h-3.5" />
-                      <span>Sửa</span>
-                    </button>
-                    <button
-                      onClick={() => handleDeleteProduct(prod.id)}
-                      className="py-1.5 bg-red-50 hover:bg-red-100 text-red-600 text-[10px] sm:text-xs font-bold rounded-xl transition flex items-center justify-center space-x-0.5 sm:space-x-1"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Xoá</span>
-                    </button>
-                  </div>
-                </div>
+        return (
+          <div className="space-y-6">
+            <div className="bg-white p-6 rounded-3xl shadow-sm border border-coffee-light flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <h3 className="font-extrabold text-lg text-coffee-dark">Danh Sách Đồ Uống</h3>
+                <p className="text-xs text-coffee-medium">Cập nhật giá mang đi, giá tại quán, trạng thái còn hàng/hết hàng và thêm đồ uống mới.</p>
               </div>
-            ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handleOptimizeAllImages}
+                  disabled={isOptimizingImages}
+                  className="px-4 py-2.5 bg-white hover:bg-coffee-light border border-coffee-light text-coffee-primary font-bold text-xs rounded-2xl transition flex items-center space-x-1.5 shadow-sm w-fit disabled:opacity-60"
+                  title="Nén lại các ảnh món cũ đang nặng để app tải nhanh hơn"
+                >
+                  {isOptimizingImages ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4 text-amber-600" />}
+                  <span>{isOptimizingImages ? 'Đang tối ưu ảnh...' : 'Tối ưu ảnh cũ'}</span>
+                </button>
+                <button
+                  onClick={openAddProduct}
+                  className="px-4 py-2.5 bg-coffee-primary hover:bg-coffee-dark text-white font-bold text-xs rounded-2xl transition flex items-center space-x-1.5 shadow w-fit"
+                >
+                  <Plus className="w-4 h-4 text-coffee-accent" />
+                  <span>Thêm đồ uống</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Thanh Tìm Kiếm & Bộ Lọc Phân Loại Danh Mục (Cà phê, Trà, Nước ép, v.v.) */}
+            <div className="bg-white p-4 rounded-3xl shadow-sm border border-coffee-light space-y-3">
+              <div className="flex flex-col sm:flex-row gap-3 items-center justify-between">
+                <div className="relative w-full sm:w-80">
+                  <input
+                    type="text"
+                    placeholder="Tìm theo tên món hoặc mã món..."
+                    value={prodSearchQuery}
+                    onChange={(e) => setProdSearchQuery(e.target.value)}
+                    className="w-full pl-9 pr-4 py-2.5 rounded-2xl border border-coffee-light focus:border-coffee-primary focus:ring-2 focus:ring-coffee-primary/20 outline-none text-xs text-coffee-dark bg-[#FAF6F0]"
+                  />
+                  <Search className="w-4 h-4 text-coffee-medium/60 absolute left-3 top-3" />
+                </div>
+                <span className="text-xs text-coffee-medium font-semibold">
+                  Hiển thị: <strong className="text-coffee-primary">{filteredAdminProducts.length}</strong> / {products.length} món
+                </span>
+              </div>
+
+              {/* Danh sách phân loại danh mục */}
+              <div className="flex items-center space-x-2 overflow-x-auto pb-1 scrollbar-thin">
+                <button
+                  type="button"
+                  onClick={() => setProdSelectedCategory('all')}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition shrink-0 ${
+                    prodSelectedCategory === 'all'
+                      ? 'bg-coffee-primary text-white shadow-xs'
+                      : 'bg-[#FAF6F0] text-coffee-dark hover:bg-coffee-light border border-coffee-light/60'
+                  }`}
+                >
+                  Tất cả ({products.length})
+                </button>
+                {categories.map((cat) => {
+                  const count = products.filter(p => p.category_id === cat.id).length;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setProdSelectedCategory(cat.id)}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition shrink-0 ${
+                        prodSelectedCategory === cat.id
+                          ? 'bg-coffee-primary text-white shadow-xs'
+                          : 'bg-[#FAF6F0] text-coffee-dark hover:bg-coffee-light border border-coffee-light/60'
+                      }`}
+                    >
+                      {cat.name} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Grid hiển thị sản phẩm */}
+            {filteredAdminProducts.length === 0 ? (
+              <div className="bg-white p-12 rounded-3xl border border-coffee-light text-center space-y-2">
+                <p className="font-bold text-coffee-medium">Không tìm thấy món đồ uống nào phù hợp</p>
+                <p className="text-xs text-coffee-medium/80">Thử thay đổi từ khóa tìm kiếm hoặc chọn danh mục khác.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 md:gap-6">
+                {filteredAdminProducts.map((prod) => (
+                  <div key={prod.id} className="bg-white rounded-3xl overflow-hidden border border-coffee-light flex flex-col shadow-sm">
+                    <div className="relative h-28 sm:h-40 bg-coffee-light">
+                      {prod.image_url ? (
+                        <img 
+                          src={prod.image_url} 
+                          alt={prod.name} 
+                          className="w-full h-full object-cover" 
+                          onError={(e) => {
+                            (e.target as HTMLImageElement).src = '/logo.jpg';
+                          }}
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-coffee-medium">
+                          <Clock className="w-8 h-8 sm:w-12 sm:h-12" />
+                        </div>
+                      )}
+                      <span className={`absolute top-2 right-2 sm:top-3 sm:right-3 text-[8px] sm:text-[9px] font-bold px-1.5 py-0.5 rounded-full uppercase ${
+                        prod.status === 'Còn hàng' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'
+                      }`}>
+                        {prod.status}
+                      </span>
+                      <span className="absolute bottom-2 left-2 text-[9px] font-bold px-1.5 py-0.5 bg-coffee-dark/80 text-coffee-accent rounded">
+                        {prod.id}
+                      </span>
+                    </div>
+
+                    <div className="p-3 sm:p-4 flex-1 flex flex-col justify-between space-y-2.5">
+                      <div>
+                        <h4 className="font-extrabold text-coffee-dark text-xs sm:text-sm line-clamp-2 leading-tight">{prod.name}</h4>
+                        <p className="text-[10px] text-coffee-medium mt-0.5">
+                          Danh mục: <strong>{categories.find(c => c.id === prod.category_id)?.name || 'Khác'}</strong>
+                        </p>
+                      </div>
+
+                      <div className="text-[10px] sm:text-xs space-y-1 bg-[#FAF6F0] p-2 rounded-xl border border-coffee-light/60">
+                        <p className="flex justify-between">
+                          <span className="text-coffee-medium">Giá vốn:</span>
+                          <strong className="text-coffee-medium">{(prod.cost_price || 0).toLocaleString('vi-VN')}đ</strong>
+                        </p>
+                        <p className="flex justify-between">
+                          <span className="text-amber-800 font-semibold">Mang đi:</span>
+                          <strong className="text-amber-700 font-black">{(prod.takeaway_price ?? prod.price ?? 0).toLocaleString('vi-VN')}đ</strong>
+                        </p>
+                        <p className="flex justify-between">
+                          <span className="text-coffee-primary font-semibold">Tại quán:</span>
+                          <strong className="text-coffee-primary font-black">{(prod.dinein_price ?? prod.price ?? 0).toLocaleString('vi-VN')}đ</strong>
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 pt-2 border-t border-coffee-light/50">
+                        <button
+                          onClick={() => openEditProduct(prod)}
+                          className="py-1.5 bg-[#FAF6F0] hover:bg-coffee-accent text-coffee-primary text-[10px] sm:text-xs font-bold rounded-xl transition flex items-center justify-center space-x-0.5 sm:space-x-1"
+                        >
+                          <Edit className="w-3.5 h-3.5" />
+                          <span>Sửa</span>
+                        </button>
+                        <button
+                          onClick={() => handleDeleteProduct(prod.id)}
+                          className="py-1.5 bg-red-50 hover:bg-red-100 text-red-600 text-[10px] sm:text-xs font-bold rounded-xl transition flex items-center justify-center space-x-0.5 sm:space-x-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Xoá</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 4. TAB QUẢN LÝ NHÂN VIÊN */}
+      {adminTab === 'promotions' && (
+        <PromotionsManager products={products} categories={categories} />
+      )}
+
       {adminTab === 'staff' && (
         <div className="space-y-6">
           <div className="bg-white p-6 rounded-3xl shadow-sm border border-coffee-light flex items-center justify-between">
@@ -5267,8 +5744,9 @@ export default function AdminPage() {
       {/* POPUP FORM CRUD SẢN PHẨM MỞ RỘNG (ĐỊNH MỨC & GIÁ VỐN) */}
       {isProductModalOpen && (() => {
         const estCost = calculateTotalEstimatedCost();
-        const profit = Number(prodPrice || 0) - estCost;
-        const profitMargin = Number(prodPrice || 0) > 0 ? Math.round((profit / Number(prodPrice)) * 100) : 0;
+        const refPrice = Number(prodTakeawayPrice || prodDineinPrice || 0);
+        const profit = refPrice - estCost;
+        const profitMargin = refPrice > 0 ? Math.round((profit / refPrice) * 100) : 0;
 
         return (
           <div className="fixed inset-0 z-[100] bg-black/60 backdrop-blur-sm overflow-y-auto p-3 sm:p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] flex justify-center items-start sm:items-center">
@@ -5279,7 +5757,7 @@ export default function AdminPage() {
                     {editingProduct ? 'Cập nhật đồ uống & Định mức' : 'Thêm đồ uống mới'}
                   </h3>
                   <p className="text-xs text-coffee-medium mt-0.5">
-                    Tùy chỉnh phân loại, tải ảnh, cài đặt công thức nguyên liệu kho & nguyên liệu pha sẵn
+                    Tùy chỉnh giá mang đi, giá tại quán, phân loại, ảnh, và công thức định lượng trừ kho
                   </p>
                 </div>
                 <button onClick={() => setIsProductModalOpen(false)} className="p-1.5 hover:bg-coffee-light rounded-xl text-coffee-medium">
@@ -5288,8 +5766,8 @@ export default function AdminPage() {
               </div>
 
               <form onSubmit={handleSaveProduct} className="space-y-5 text-xs">
-                {/* 1. Thông tin cơ bản */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {/* 1. Thông tin cơ bản & 2 mức giá */}
+                <div className="space-y-3">
                   {/* Tên món */}
                   <div className="space-y-1.5">
                     <label className="font-bold text-coffee-medium uppercase">Tên đồ uống *</label>
@@ -5297,25 +5775,47 @@ export default function AdminPage() {
                       type="text"
                       value={prodName}
                       onChange={(e) => setProdName(e.target.value)}
-                      placeholder="VD: Cà phê sữa muối..."
+                      placeholder="VD: Cà phê sữa muối, Nước ép thơm..."
                       className="w-full bg-[#FAF6F0] px-4 py-2.5 rounded-2xl border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark font-medium"
                       required
                     />
                   </div>
 
-                  {/* Giá bán */}
-                  <div className="space-y-1.5">
-                    <label className="font-bold text-coffee-medium uppercase">Giá bán (VND) *</label>
-                    <input
-                      type="number"
-                      value={prodPrice || ''}
-                      onChange={(e) => setProdPrice(Number(e.target.value))}
-                      placeholder="VD: 25000"
-                      className="w-full bg-[#FAF6F0] px-4 py-2.5 rounded-2xl border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark font-bold"
-                      min={0}
-                      step={1000}
-                      required
-                    />
+                  {/* 2 mục giá: Giá mang đi & Giá tại quán */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label className="font-bold text-coffee-medium uppercase flex items-center justify-between">
+                        <span>Giá mang đi (VND) *</span>
+                        <span className="text-[10px] text-amber-700 font-extrabold uppercase bg-amber-100 px-1.5 py-0.5 rounded">Takeaway</span>
+                      </label>
+                      <input
+                        type="number"
+                        value={prodTakeawayPrice || ''}
+                        onChange={(e) => setProdTakeawayPrice(Number(e.target.value))}
+                        placeholder="VD: 25000"
+                        className="w-full bg-[#FAF6F0] px-4 py-2.5 rounded-2xl border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark font-bold"
+                        min={0}
+                        step={1000}
+                        required
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="font-bold text-coffee-medium uppercase flex items-center justify-between">
+                        <span>Giá tại quán (VND) *</span>
+                        <span className="text-[10px] text-coffee-primary font-extrabold uppercase bg-coffee-cream/40 px-1.5 py-0.5 rounded">Tại quán</span>
+                      </label>
+                      <input
+                        type="number"
+                        value={prodDineinPrice || ''}
+                        onChange={(e) => setProdDineinPrice(Number(e.target.value))}
+                        placeholder="VD: 30000"
+                        className="w-full bg-[#FAF6F0] px-4 py-2.5 rounded-2xl border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark font-bold"
+                        min={0}
+                        step={1000}
+                        required
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -5379,32 +5879,96 @@ export default function AdminPage() {
                 </div>
 
                 {/* 3. Hình ảnh món */}
-                <div className="space-y-1.5 bg-[#FAF6F0] p-4 rounded-2xl border border-coffee-light/70">
-                  <label className="font-bold text-coffee-medium uppercase block">Hình ảnh đồ uống</label>
+                <div className="space-y-2.5 bg-[#FAF6F0] p-4 rounded-2xl border border-coffee-light/70">
+                  <div className="flex items-center justify-between">
+                    <label className="font-bold text-coffee-medium uppercase block">Hình ảnh đồ uống</label>
+                    {prodImageUrl ? (
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                        <span>{prodImageSizeKB ? `Chuẩn WebP (~${prodImageSizeKB} KB)` : 'Ảnh sẵn sàng'}</span>
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-coffee-medium italic">Chưa có ảnh (sử dụng logo mặc định)</span>
+                    )}
+                  </div>
+
                   <div className="flex items-center gap-4">
-                    <div className="w-16 h-16 rounded-2xl border border-coffee-light overflow-hidden bg-white shrink-0 flex items-center justify-center shadow-inner">
-                      {prodImageUrl ? (
-                        <img src={prodImageUrl} alt="Preview" className="w-full h-full object-cover" />
+                    {/* Hộp xem trước ảnh */}
+                    <div className="relative w-20 h-20 rounded-2xl border-2 border-dashed border-coffee-light overflow-hidden bg-white shrink-0 flex items-center justify-center shadow-inner group">
+                      {isCompressingImage ? (
+                        <div className="flex flex-col items-center justify-center text-coffee-primary p-2 text-center">
+                          <Loader2 className="w-6 h-6 animate-spin mb-1 text-coffee-accent" />
+                          <span className="text-[9px] font-bold">Đang nén...</span>
+                        </div>
+                      ) : prodImageUrl ? (
+                        <>
+                          <img 
+                            src={prodImageUrl} 
+                            alt="Preview" 
+                            className="w-full h-full object-cover" 
+                            onError={(e) => {
+                              (e.target as HTMLImageElement).src = '/logo.jpg';
+                            }}
+                          />
+                          <button
+                            type="button"
+                            onClick={handleRemoveImage}
+                            className="absolute inset-0 bg-black/60 text-white opacity-0 group-hover:opacity-100 flex flex-col items-center justify-center transition text-[10px] font-bold"
+                            title="Xóa ảnh này"
+                          >
+                            <Trash2 className="w-4 h-4 mb-0.5 text-red-300" />
+                            <span>Gỡ ảnh</span>
+                          </button>
+                        </>
                       ) : (
                         <Coffee className="w-8 h-8 text-coffee-light" />
                       )}
                     </div>
+
+                    {/* Nút upload & thông tin */}
                     <div className="flex-1 space-y-2">
-                      <div className="flex items-center gap-2">
-                        <label className="px-3.5 py-2 bg-white hover:bg-coffee-light border border-coffee-light rounded-xl font-bold text-coffee-primary cursor-pointer transition text-xs inline-flex items-center gap-1.5 shadow-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className={`px-3.5 py-2 bg-white hover:bg-coffee-light border border-coffee-light rounded-xl font-bold text-coffee-primary cursor-pointer transition text-xs inline-flex items-center gap-1.5 shadow-sm ${
+                          isCompressingImage ? 'opacity-50 pointer-events-none' : ''
+                        }`}>
                           <Upload className="w-3.5 h-3.5" />
-                          <span>Tải ảnh từ máy</span>
-                          <input type="file" accept="image/*" onChange={handleImageFileChange} className="hidden" />
+                          <span>{prodImageUrl ? 'Đổi ảnh khác' : 'Tải ảnh từ máy / điện thoại'}</span>
+                          <input 
+                            type="file" 
+                            accept="image/*" 
+                            onChange={handleImageFileChange} 
+                            className="hidden" 
+                            disabled={isCompressingImage}
+                          />
                         </label>
-                        <span className="text-[11px] text-coffee-medium">hoặc dán link bên dưới:</span>
+
+                        {prodImageUrl && (
+                          <button
+                            type="button"
+                            onClick={handleRemoveImage}
+                            className="px-3 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-xl font-bold text-xs inline-flex items-center gap-1 transition shadow-sm"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Xóa ảnh</span>
+                          </button>
+                        )}
                       </div>
-                      <input
-                        type="text"
-                        value={prodImageUrl}
-                        onChange={(e) => setProdImageUrl(e.target.value)}
-                        placeholder="VD: /products/CP001.png hoặc https://..."
-                        className="w-full bg-white px-3.5 py-2 rounded-xl border border-coffee-light text-coffee-dark placeholder-coffee-medium/60 text-xs"
-                      />
+
+                      <div className="space-y-1">
+                        <p className="text-[10px] text-coffee-medium leading-relaxed">
+                          ⚡ <strong>Tự động tối ưu WebP (~20KB):</strong> Lưu vĩnh viễn trên Supabase Cloud Database. Đồng bộ tức thì và xem được trên mọi máy tính, điện thoại nhân viên và App POS exe!
+                        </p>
+                        <input
+                          type="text"
+                          value={prodImageUrl}
+                          onChange={(e) => {
+                            setProdImageUrl(e.target.value);
+                            setProdImageSizeKB(e.target.value ? estimateBase64SizeKB(e.target.value) : null);
+                          }}
+                          placeholder="Hoặc dán URL/đường dẫn ảnh: /products/CP001.png hoặc https://..."
+                          className="w-full bg-white px-3.5 py-1.5 rounded-xl border border-coffee-light text-coffee-dark placeholder-coffee-medium/60 text-xs"
+                        />
+                      </div>
                     </div>
                   </div>
                 </div>

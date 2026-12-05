@@ -1,4 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
+import { verifyPassword, sessionPasswordMatches } from '@/lib/passwordHash';
+import { dataUrlToBlob } from '@/lib/imageUtils';
+import { mapPromotionToClient, hasTimeWindow, getItemRule, itemHasTakeawayOverride, TAKEAWAY_COMPANION_SUFFIX, type Promotion } from '@/lib/promotions';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
@@ -32,6 +35,17 @@ if (typeof window !== 'undefined') {
     const cachedUsers = localStorage.getItem('ava_users');
     if (cachedUsers && (cachedUsers.includes('Nguyễn Văn Minh') || cachedUsers.includes('Trần Thị Thuỷ'))) {
       localStorage.removeItem('ava_users');
+    } else if (cachedUsers && isSupabaseConfigured && cachedUsers.includes('"password"')) {
+      // Bảo mật: xóa mật khẩu nhân viên còn lưu tạm trong bộ nhớ trình duyệt từ các bản trước
+      try {
+        const cleaned = JSON.parse(cachedUsers).map((u: any) => {
+          const { password: _password, ...rest } = u || {};
+          return rest;
+        });
+        localStorage.setItem('ava_users', JSON.stringify(cleaned));
+      } catch (_) {
+        localStorage.removeItem('ava_users');
+      }
     }
 
     // Nếu current_user cũ đang là 'Nguyễn Văn Minh' hoặc 'Trần Thị Thuỷ': xóa để người dùng đăng nhập lại
@@ -39,8 +53,33 @@ if (typeof window !== 'undefined') {
     if (currentUserStr && (currentUserStr.includes('Nguyễn Văn Minh') || currentUserStr.includes('Trần Thị Thuỷ'))) {
       localStorage.removeItem('ava_current_user');
     }
+
+    // Dọn cache POS cũ khi có đợt cập nhật menu mới (2 bảng giá mang về / ngồi lại)
+    const menuVersion = 'v3_hocmon_dual_pricing';
+    if (localStorage.getItem('ava_menu_version') !== menuVersion) {
+      localStorage.removeItem('ava_products');
+      localStorage.removeItem('ava_pos_cache_products');
+      localStorage.removeItem('ava_pos_cache_categories');
+      localStorage.removeItem('ava_categories');
+      localStorage.removeItem('ava_recipes');
+      localStorage.setItem('ava_menu_version', menuVersion);
+    }
   } catch (e) {}
 }
+
+// Giới hạn thời gian chờ mỗi request Supabase: khi mạng chập chờn, request sẽ báo lỗi
+// thay vì treo vô hạn khiến nút "Thanh toán" / "Lưu đơn" quay mãi không dừng.
+const SUPABASE_REQUEST_TIMEOUT_MS = 20000;
+const fetchWithTimeout: typeof fetch = (input, init) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUPABASE_REQUEST_TIMEOUT_MS);
+  const outerSignal = init?.signal;
+  if (outerSignal) {
+    if (outerSignal.aborted) controller.abort();
+    else outerSignal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+  return fetch(input, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
+};
 
 export const supabase = isSupabaseConfigured
   ? createClient(supabaseUrl, supabaseAnonKey, {
@@ -49,15 +88,121 @@ export const supabase = isSupabaseConfigured
         autoRefreshToken: false,
         detectSessionInUrl: false,
         storageKey: 'ava_none'
+      },
+      global: {
+        fetch: fetchWithTimeout
       }
     })
   : null;
 
 // Cache variables for performance optimization
 let cachedTables: any[] | null = null;
+let lastTablesFetchTime = 0;
 let cachedCategories: any[] | null = null;
 let cachedProducts: any[] | null = null;
 let cachedRecipes: any[] | null = null;
+// Chương trình ưu đãi (giữ trong bộ nhớ như thực đơn, làm mới ngay qua sự kiện menu_update)
+let cachedPromotions: Promotion[] | null = null;
+let lastPromotionsFetchTime = 0;
+let promotionsTableMissing = false;
+let lastRecipesFetchTime = 0;
+let stockMutationQueue: Promise<unknown> = Promise.resolve();
+let lastSalesLogConsolidateTime = 0;
+let ordersInFlight: Promise<any[]> | null = null;
+let orderItemsInFlight: Promise<any[]> | null = null;
+// Công thức được giữ trong bộ nhớ tối đa 5 phút; khi Admin sửa định lượng (ví dụ bỏ ly đen),
+// sự kiện realtime (congthuc / menu_update) xóa cache ngay nên máy POS nhận công thức mới tức thì.
+const RECIPES_CACHE_TTL_MS = 5 * 60 * 1000;
+// Thực đơn (món, giá, ảnh) giữ trong bộ nhớ tối đa 5 phút (ngoài ra còn được làm mới ngay qua sự kiện menu_update)
+const MENU_CACHE_TTL_MS = 5 * 60 * 1000;
+let lastProductsFetchTime = 0;
+let lastCategoriesFetchTime = 0;
+// Kho ảnh món trên Supabase Storage (tạo bởi file supabase/nang_cap_hocmon_tu_k300.sql)
+const PRODUCT_IMAGE_BUCKET = 'product-images';
+
+/**
+ * Gom nhiều sự kiện realtime liên tiếp thành 1 lần tải lại dữ liệu duy nhất.
+ * Mỗi lần thanh toán sinh ra hàng chục sự kiện (hoadon, hoadondetail, nguyenlieu, lichsukho...),
+ * nếu mỗi sự kiện đều tải lại toàn bộ dữ liệu thì máy sẽ bị nghẽn mạng và đứng.
+ */
+export function createCoalescedRefresher(
+  task: () => unknown,
+  waitMs = 500,
+  maxWaitMs = 2500,
+  options?: {
+    // Tiết kiệm băng thông Supabase: màn hình đang bị ẩn (tab khác / điện thoại tắt màn hình)
+    // thì KHÔNG tải lại, chỉ ghi nhớ và tải 1 lần khi người dùng quay lại xem.
+    onlyWhenVisible?: boolean;
+  }
+) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let firstRequestAt = 0;
+  let running = false;
+  let queued = false;
+  let disposed = false;
+  let pendingWhileHidden = false;
+
+  const isHidden = () =>
+    !!options?.onlyWhenVisible && typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+  const handleVisible = () => {
+    if (!isHidden() && pendingWhileHidden && !disposed) {
+      pendingWhileHidden = false;
+      schedule();
+    }
+  };
+  if (options?.onlyWhenVisible && typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisible);
+  }
+
+  const run = async () => {
+    timer = null;
+    firstRequestAt = 0;
+    if (isHidden()) {
+      pendingWhileHidden = true;
+      return;
+    }
+    if (running) {
+      queued = true;
+      return;
+    }
+    running = true;
+    try {
+      await task();
+    } catch (err) {
+      console.warn('Lỗi khi tải lại dữ liệu realtime:', err);
+    } finally {
+      running = false;
+      if (queued && !disposed) {
+        queued = false;
+        schedule();
+      }
+    }
+  };
+
+  const schedule = () => {
+    if (disposed) return;
+    const now = Date.now();
+    if (!firstRequestAt) firstRequestAt = now;
+    if (timer) {
+      // Đã chờ quá lâu vì sự kiện dồn dập liên tục -> để timer hiện tại chạy, không lùi thêm
+      if (now - firstRequestAt >= maxWaitMs) return;
+      clearTimeout(timer);
+    }
+    timer = setTimeout(run, waitMs);
+  };
+
+  const cancel = () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (options?.onlyWhenVisible && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisible);
+    }
+  };
+
+  return Object.assign(schedule, { cancel });
+}
 
 // Shared Realtime Sync Channel & Event Listeners
 let sharedRealtimeChannel: any = null;
@@ -66,7 +211,9 @@ const realtimeListeners: { [event: string]: Set<(payload: any) => void> } = {
   order_update: new Set(),
   report_update: new Set(),
   inventory_update: new Set(),
-  attendance_update: new Set()
+  attendance_update: new Set(),
+  // Admin thêm / sửa món, đổi ảnh, đổi giá, đổi công thức -> mọi máy tải lại thực đơn
+  menu_update: new Set()
 };
 
 function getSharedRealtimeChannel() {
@@ -76,28 +223,43 @@ function getSharedRealtimeChannel() {
 
     // 1. Lắng nghe phát sóng từ các thiết bị khác (Broadcast - siêu nhanh ~20ms, không phụ thuộc Postgres publication)
     sharedRealtimeChannel
-      .on('broadcast', { event: 'table_update' }, (payload: any) => {
+      .on('broadcast', { event: 'table_update' }, (msg: any) => {
         cachedTables = null;
+        const payload = msg?.payload || msg;
         realtimeListeners['table_update']?.forEach(fn => {
           try { fn(payload); } catch (e) { console.error(e); }
         });
       })
-      .on('broadcast', { event: 'order_update' }, (payload: any) => {
+      .on('broadcast', { event: 'order_update' }, (msg: any) => {
+        const payload = msg?.payload || msg;
         realtimeListeners['order_update']?.forEach(fn => {
           try { fn(payload); } catch (e) { console.error(e); }
         });
       })
-      .on('broadcast', { event: 'report_update' }, (payload: any) => {
+      .on('broadcast', { event: 'report_update' }, (msg: any) => {
+        const payload = msg?.payload || msg;
         realtimeListeners['report_update']?.forEach(fn => {
           try { fn(payload); } catch (e) { console.error(e); }
         });
       })
-      .on('broadcast', { event: 'inventory_update' }, (payload: any) => {
+      .on('broadcast', { event: 'inventory_update' }, (msg: any) => {
+        const payload = msg?.payload || msg;
         realtimeListeners['inventory_update']?.forEach(fn => {
           try { fn(payload); } catch (e) { console.error(e); }
         });
       })
-      .on('broadcast', { event: 'attendance_update' }, (payload: any) => {
+      .on('broadcast', { event: 'menu_update' }, (msg: any) => {
+        cachedProducts = null;
+        cachedCategories = null;
+        cachedRecipes = null;
+        lastRecipesFetchTime = 0;
+        const payload = msg?.payload || msg;
+        realtimeListeners['menu_update']?.forEach(fn => {
+          try { fn(payload); } catch (e) { console.error(e); }
+        });
+      })
+      .on('broadcast', { event: 'attendance_update' }, (msg: any) => {
+        const payload = msg?.payload || msg;
         realtimeListeners['attendance_update']?.forEach(fn => {
           try { fn(payload); } catch (e) { console.error(e); }
         });
@@ -144,12 +306,27 @@ function getSharedRealtimeChannel() {
           try { fn(payload); } catch (e) { console.error(e); }
         });
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chamcong' }, (payload: any) => {
+        realtimeListeners['attendance_update']?.forEach(fn => {
+          try { fn(payload); } catch (e) { console.error(e); }
+        });
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'nghiphep' }, (payload: any) => {
+        realtimeListeners['attendance_update']?.forEach(fn => {
+          try { fn(payload); } catch (e) { console.error(e); }
+        });
+      })
+      // Admin sửa công thức định lượng -> xóa cache công thức để lần trừ kho kế tiếp dùng công thức mới
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'congthuc' }, () => {
+        cachedRecipes = null;
+        lastRecipesFetchTime = 0;
+      })
       .subscribe();
   }
   return sharedRealtimeChannel;
 }
 
-export function broadcastRealtimeEvent(event: 'table_update' | 'order_update' | 'report_update' | 'inventory_update' | 'attendance_update', payload?: any) {
+export function broadcastRealtimeEvent(event: 'table_update' | 'order_update' | 'report_update' | 'inventory_update' | 'attendance_update' | 'menu_update', payload?: any) {
   try {
     const ch = getSharedRealtimeChannel();
     if (ch) {
@@ -162,6 +339,17 @@ export function broadcastRealtimeEvent(event: 'table_update' | 'order_update' | 
   } catch (err) {
     console.warn('Lỗi gửi broadcast realtime:', err);
   }
+}
+
+export function onRealtimeEvent(
+  event: 'table_update' | 'order_update' | 'report_update' | 'inventory_update' | 'attendance_update' | 'menu_update',
+  callback: (payload: any) => void
+): () => void {
+  getSharedRealtimeChannel();
+  realtimeListeners[event]?.add(callback);
+  return () => {
+    realtimeListeners[event]?.delete(callback);
+  };
 }
 
 // Helper tạo ID ngắn giống trên database khi offline (ví dụ: p_3a4b5c)
@@ -1016,6 +1204,9 @@ export interface StoreSettings {
   bill_footer: string;
   printer_ip: string;
   printer_port: number;
+  pos_bridge_ip?: string;
+  // Thuế GTGT in trên bill (giá bán đã gồm thuế). Mặc định 8%, sau này đổi 10% chỉ cần sửa số này.
+  vat_rate?: number;
 }
 
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
@@ -1024,7 +1215,8 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   store_phone: '',
   bill_footer: 'AVA COFFEE XIN CẢM ƠN QUÝ KHÁCH !\nCHÚC QUÝ KHÁCH NGON MIỆNG',
   printer_ip: '192.168.1.232',
-  printer_port: 9100
+  printer_port: 9100,
+  vat_rate: 0.08
 };
 
 // Lớp Mock Database lưu trữ qua LocalStorage
@@ -1066,7 +1258,10 @@ export const mockDb = {
   setStoreSettings: (settings: StoreSettings) => setStorageItem('ava_store_settings', settings)
 };
 
-export const getCurrentUser = (): typeof MOCK_USERS[0] | null => {
+// Người dùng đang đăng nhập (kèm mã phiên khi đã chạy bảo mật v3)
+export type SessionUser = typeof MOCK_USERS[0] & { session_token?: string };
+
+export const getCurrentUser = (): SessionUser | null => {
   if (typeof window === 'undefined') return null;
   const user = localStorage.getItem('ava_current_user');
   if (!user) {
@@ -1079,13 +1274,50 @@ export const getCurrentUser = (): typeof MOCK_USERS[0] | null => {
   }
 };
 
-export const setCurrentUser = (user: typeof MOCK_USERS[0] | null) => {
+export const setCurrentUser = (user: SessionUser | null) => {
   if (typeof window !== 'undefined') {
     if (user === null) {
       localStorage.removeItem('ava_current_user');
     } else {
-      localStorage.setItem('ava_current_user', JSON.stringify(user));
+      // Đã có mã phiên -> KHÔNG lưu mật khẩu (kể cả dạng mã hóa) trong máy
+      const toStore: any = { ...user };
+      if (toStore.session_token) delete toStore.password;
+      localStorage.setItem('ava_current_user', JSON.stringify(toStore));
     }
+  }
+};
+
+// Các cột thông tin nhân viên được phép đọc từ bên ngoài (cột mật khẩu bị khóa ở server)
+const PUBLIC_USER_COLUMNS = 'id, username, email, ho_ten, vai_tro, ngay_tao';
+
+// Báo lỗi khi tài khoản bị tạm khóa vì nhập sai mật khẩu nhiều lần
+export const LOGIN_LOCKED_ERROR = 'TAI_KHOAN_TAM_KHOA';
+
+// Hàm trên server chưa tồn tại (chưa chạy file SQL nâng cấp) -> dùng cách cũ
+function isMissingRpcError(error: any): boolean {
+  const code = error?.code || '';
+  const message = String(error?.message || '');
+  return code === 'PGRST202' || code === '42883' || /could not find the function|does not exist/i.test(message);
+}
+
+// Sự kiện báo cho MainLayout biết phiên đăng nhập vừa thay đổi (đăng xuất từ màn hình POS, v.v.)
+export const AUTH_CHANGE_EVENT = 'ava-auth-change';
+
+/**
+ * Đăng xuất tài khoản hiện tại.
+ * Không phụ thuộc window.location.reload(): trên app POS (.exe Tauri) trang có thể đang ở
+ * đường dẫn client-side (/pos, /admin...) mà khi reload WebView không nạp lại đúng trang,
+ * khiến bấm "Đăng xuất" như không có tác dụng. MainLayout lắng nghe sự kiện và hiện ngay màn hình đăng nhập.
+ */
+export const logoutCurrentUser = () => {
+  // Hủy mã phiên trên server (chạy nền, mất mạng cũng không sao)
+  const token = getCurrentUser()?.session_token;
+  if (token && isSupabaseConfigured && supabase) {
+    supabase.rpc('ava_dang_xuat', { p_token: token }).then(() => undefined, () => undefined);
+  }
+  setCurrentUser(null);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_CHANGE_EVENT));
   }
 };
 
@@ -1099,6 +1331,334 @@ const mapUserToClient = (u: any) => u ? {
   role: u.vai_tro,
   created_at: u.ngay_tao
 } : null;
+
+// Các nguyên liệu ly được trừ kho tại AVA Coffee Hóc Môn (có Ly trà tắc riêng cho Trà tắc / Chanh đá)
+const CUP_INGREDIENT_IDS = ['ing_lyden', 'ing_lytrang', 'ing_lyhoavan', 'ing_lytratac'];
+const RECIPE_CUP_INGREDIENT_IDS = [...CUP_INGREDIENT_IDS];
+// Thẻ CŨ [Ly: ...]: chỉ có hiệu lực khi công thức món có ly (đơn cũ của Bò húc / Nước suối còn dính thẻ ly đen sai)
+const CUP_TAG_REGEX = /\[Ly:\s*(ing_ly[a-z]+)\]/;
+// Thẻ MỚI [Ly chọn: ...]: lựa chọn của nhân viên trên POS, LUÔN được tôn trọng (kể cả "none" = Không dùng ly)
+const CUP_CHOICE_TAG_REGEX = /\[Ly chọn:\s*(ing_ly[a-z]+|none)\]/;
+/** Lựa chọn "Không dùng ly" */
+export const CUP_NONE = 'none';
+/** Thứ tự xoay khi bấm nút ly: Đen -> Trắng -> Hoa văn -> Trà tắc -> Không dùng ly -> Đen */
+export const CUP_CYCLE_ORDER = ['ing_lyden', 'ing_lytrang', 'ing_lyhoavan', 'ing_lytratac', CUP_NONE];
+
+function normalizeCupId(cupId?: string | null): string | undefined {
+  if (!cupId) return undefined;
+  return CUP_INGREDIENT_IDS.includes(cupId) ? cupId : undefined;
+}
+
+function normalizeCupChoice(cupId?: string | null): string | undefined {
+  if (cupId === CUP_NONE) return CUP_NONE;
+  return normalizeCupId(cupId);
+}
+
+/** Lựa chọn ly kế tiếp khi nhân viên bấm nút ly */
+export function getNextCupChoice(current?: string | null): string {
+  const idx = CUP_CYCLE_ORDER.indexOf(normalizeCupChoice(current) || '');
+  return CUP_CYCLE_ORDER[(idx + 1) % CUP_CYCLE_ORDER.length];
+}
+
+/** Topping (trân châu, hạt đác...) không phải đồ uống -> không có lựa chọn ly */
+export function isToppingProduct(productId?: string, productName?: string): boolean {
+  const lowerName = (productName || '').toLowerCase();
+  return Boolean(
+    (productId && productId.startsWith('TP')) ||
+    lowerName.includes('trân châu') || lowerName.includes('hạt đác')
+  );
+}
+
+/** Xóa thẻ [Ly: ...] / [Ly chọn: ...] khỏi ghi chú món */
+export function stripCupTag(notes?: string | null): string {
+  return (notes || '')
+    .replace(/\s*\[Ly:\s*ing_ly[a-z]+\]/g, '')
+    .replace(/\s*\[Ly chọn:\s*(?:ing_ly[a-z]+|none)\]/g, '')
+    .trim();
+}
+
+/**
+ * Trả về mã nguyên liệu ly mặc định cho một sản phẩm.
+ * NGUYÊN TẮC: Công thức định lượng là nguồn duy nhất quyết định món có dùng ly hay không.
+ * - Khi đã có danh sách công thức: món nào công thức có ly mới trả về ly, công thức không có ly -> không trừ ly.
+ * - Chỉ khi chưa tải được công thức (mất mạng lúc khởi động) mới dùng bảng tra cứu dự phòng bên dưới.
+ */
+export function getDefaultCupId(productId?: string, productName?: string, recipesList?: any[]): string | undefined {
+  if (!productId && !productName) return undefined;
+  const pId = productId || '';
+
+  if (
+    (pId && pId.startsWith('TP')) ||
+    (productName && (productName.toLowerCase().includes('trân châu') || productName.toLowerCase().includes('hạt đác')))
+  ) {
+    return undefined;
+  }
+
+  // 1. Công thức định lượng (ưu tiên danh sách truyền vào, sau đó tới cache công thức trong bộ nhớ)
+  const recipeSource = recipesList && recipesList.length > 0 ? recipesList : cachedRecipes;
+  if (recipeSource && recipeSource.length > 0 && pId) {
+    const cupRecipe = recipeSource.find(
+      r => (r.product_id === pId || r.id_san_pham === pId) &&
+           RECIPE_CUP_INGREDIENT_IDS.includes(r.ingredient_id || r.id_nguyen_lieu)
+    );
+    // Công thức không có ly (ví dụ Bò húc, Nước suối đã bỏ ly đen) -> tuyệt đối không gán ly
+    return cupRecipe ? normalizeCupId(cupRecipe.ingredient_id || cupRecipe.id_nguyen_lieu) : undefined;
+  }
+
+  // 2. DỰ PHÒNG khi chưa tải được công thức: tra cứu tức thì (0ms) theo mã món thực đơn AVA Coffee Hóc Môn
+  // Ly Đen AVA: Cà phê đá (CP001), Chanh nóng (TUK006)
+  const LY_DEN_IDS = ['CP001', 'TUK006'];
+  if (pId && LY_DEN_IDS.includes(pId)) return 'ing_lyden';
+
+  // Ly Trà Tắc: Trà tắc (T001), Chanh đá (TUK005)
+  const LY_TRATAC_IDS = ['T001', 'TUK005'];
+  if (pId && LY_TRATAC_IDS.includes(pId)) return 'ing_lytratac';
+
+  // Ly Hoa Văn AVA: Cà phê sữa tươi (CP003), trà trái cây (T002-T005), soda (S001-S005)
+  const LY_HOAVAN_IDS = [
+    'CP003',
+    'T002', 'T003', 'T004', 'T005',
+    'S001', 'S002', 'S003', 'S004', 'S005'
+  ];
+  if (pId && LY_HOAVAN_IDS.includes(pId)) return 'ing_lyhoavan';
+
+  // Ly Trắng AVA: cà phê sữa, cacao, matcha, sữa lắc, yaourt
+  const LY_TRANG_IDS = [
+    'CP002', 'CP004', 'CP005', 'CP006',
+    'TUK001', 'TUK002', 'TUK003', 'TUK004',
+    'SL001', 'SL002', 'SL003', 'SL004', 'SL005',
+    'Y001', 'Y002', 'Y003', 'Y004', 'Y005'
+  ];
+  if (pId && LY_TRANG_IDS.includes(pId)) return 'ing_lytrang';
+
+  // Nước ngọt đóng chai / lon (N001-N008): không dùng ly
+  if (pId && /^N\d+$/.test(pId)) return undefined;
+
+  // 3. Quy tắc từ khóa tên món (phòng trường hợp admin tạo thêm món mới)
+  const lowerName = (productName || '').toLowerCase().trim();
+  if (
+    lowerName.includes('bò húc') || lowerName.includes('nước suối') || lowerName.includes('coca') ||
+    lowerName.includes('pepsi') || lowerName.includes('sting') || lowerName.includes('7-up') ||
+    lowerName.includes('revive') || lowerName.includes('number 1')
+  ) {
+    return undefined;
+  }
+  if (lowerName.includes('trà tắc') || lowerName.includes('chanh đá')) {
+    return 'ing_lytratac';
+  }
+  if (
+    (lowerName.includes('cà phê đá') && !lowerName.includes('lớn')) ||
+    lowerName.includes('chanh nóng')
+  ) {
+    return 'ing_lyden';
+  }
+
+  if (
+    lowerName.includes('lớn') ||
+    lowerName.includes('sữa tươi') ||
+    lowerName.includes('hoa văn') ||
+    lowerName.includes('soda') ||
+    (lowerName.includes('trà') && !lowerName.includes('lipton'))
+  ) {
+    return 'ing_lyhoavan';
+  }
+
+  return 'ing_lytrang';
+}
+
+/**
+ * Xác định chính xác loại ly sẽ trừ kho cho 1 món trong đơn.
+ * - Công thức món KHÔNG có ly -> trả về undefined (không trừ ly nào, bỏ qua mọi thẻ [Ly: ...] cũ trong ghi chú).
+ * - Công thức món CÓ ly -> dùng ly nhân viên đã chọn đổi (cup_id / thẻ [Ly: ...]) nếu có, không thì dùng ly trong công thức.
+ */
+export function resolveItemCupId(
+  productId?: string,
+  productName?: string,
+  notes?: string | null,
+  explicitCupId?: string | null,
+  recipesList?: any[]
+): string | undefined {
+  const choice = resolveItemCupChoice(productId, productName, notes, explicitCupId, recipesList);
+  return choice && choice !== CUP_NONE ? choice : undefined;
+}
+
+/** Lựa chọn ly mặc định khi thêm món vào giỏ: ly theo công thức, đồ uống không có ly -> "Không dùng ly", topping -> không có */
+export function getInitialCupChoice(productId?: string, productName?: string, recipesList?: any[]): string | undefined {
+  if (isToppingProduct(productId, productName)) return undefined;
+  return getDefaultCupId(productId, productName, recipesList) || CUP_NONE;
+}
+
+/**
+ * Lựa chọn ly của 1 món để HIỂN THỊ & LƯU: mã ly, CUP_NONE ("Không dùng ly") hoặc undefined (topping).
+ * - Nhân viên đã chọn (cup_id / thẻ [Ly chọn: ...]) -> luôn theo lựa chọn đó, kể cả Bò húc chọn sang ly đen.
+ * - Thẻ cũ [Ly: ...] -> chỉ dùng khi công thức món có ly (giữ đúng quy tắc cũ cho đơn trước đây).
+ */
+export function resolveItemCupChoice(
+  productId?: string,
+  productName?: string,
+  notes?: string | null,
+  explicitCupId?: string | null,
+  recipesList?: any[]
+): string | undefined {
+  const explicitChoice = normalizeCupChoice(explicitCupId) || normalizeCupChoice((notes || '').match(CUP_CHOICE_TAG_REGEX)?.[1]);
+  if (explicitChoice) return explicitChoice;
+  if (isToppingProduct(productId, productName)) return undefined;
+
+  const legacyCup = normalizeCupId((notes || '').match(CUP_TAG_REGEX)?.[1]);
+  const recipeSource = recipesList && recipesList.length > 0 ? recipesList : cachedRecipes;
+
+  if (recipeSource && recipeSource.length > 0 && productId) {
+    const recipeCup = getDefaultCupId(productId, productName, recipeSource);
+    if (!recipeCup) return CUP_NONE;
+    return legacyCup || recipeCup;
+  }
+
+  // Chưa tải được công thức: giữ nguyên lựa chọn của nhân viên, không có thì tra cứu dự phòng
+  return legacyCup || getInitialCupChoice(productId, productName);
+}
+
+/**
+ * Tính tổng lượng nguyên liệu cần trừ cho danh sách món dựa trên công thức định lượng.
+ * Dùng chung cho trừ kho khi bán và hoàn kho khi hủy để 2 chiều luôn khớp nhau.
+ */
+function buildIngredientChanges(
+  items: Array<{ product_id: string; quantity: number; name?: string; notes?: string; ghi_chu?: string; cup_id?: string }>,
+  recipes: any[]
+): { [ingredientId: string]: { deductQty: number; productIds: string[] } } {
+  const changes: { [ingredientId: string]: { deductQty: number; productIds: string[] } } = {};
+  for (const item of items) {
+    const qty = Number(item.quantity) || 0;
+    if (!item.product_id || qty <= 0) continue;
+    const itemRecipes = recipes.filter(r => r.product_id === item.product_id);
+    const recipeHasCup = itemRecipes.some(r => RECIPE_CUP_INGREDIENT_IDS.includes(r.ingredient_id));
+    // undefined = không trừ ly (Không dùng ly / topping / công thức không ly)
+    const chosenCup = resolveItemCupId(item.product_id, item.name, item.notes || item.ghi_chu || '', item.cup_id, recipes);
+    const addChange = (ingId: string, amount: number) => {
+      if (amount <= 0) return;
+      if (!changes[ingId]) changes[ingId] = { deductQty: 0, productIds: [] };
+      changes[ingId].deductQty += amount;
+      if (!changes[ingId].productIds.includes(item.product_id)) {
+        changes[ingId].productIds.push(item.product_id);
+      }
+    };
+
+    for (const rec of itemRecipes) {
+      let targetIngId = rec.ingredient_id;
+      if (RECIPE_CUP_INGREDIENT_IDS.includes(targetIngId)) {
+        // Nhân viên chọn "Không dùng ly" -> bỏ qua ly trong công thức
+        if (!chosenCup) continue;
+        // Ly trà tắc cũ -> ly hoa văn; nhân viên đổi loại ly -> trừ đúng loại ly đã chọn
+        targetIngId = chosenCup;
+      }
+      addChange(targetIngId, (Number(rec.quantity_needed) || 0) * qty);
+    }
+
+    // Món công thức không có ly (Bò húc, Nước suối...) nhưng nhân viên chọn ly -> trừ 1 ly đã chọn cho mỗi phần
+    if (!recipeHasCup && chosenCup) addChange(chosenCup, qty);
+  }
+  return changes;
+}
+
+// =========================================================================
+// HÀM KHO NGUYÊN TỬ TRÊN SUPABASE (file supabase/nang_cap_hocmon_tu_k300.sql)
+// - Đã chạy file SQL: cộng/trừ kho thực hiện thẳng trên server, 2 máy bán cùng lúc không bao giờ lệch kho.
+// - Chưa chạy file SQL: tự động dùng cách cũ, app vẫn bán hàng bình thường.
+// =========================================================================
+let stockRpcUnavailableAt = 0;
+
+async function callStockRpc(fnName: string, params: Record<string, any>): Promise<'ok' | 'unavailable'> {
+  if (!isSupabaseConfigured || !supabase) return 'unavailable';
+  // Vừa xác nhận chưa có hàm -> 10 phút sau mới thử lại (lúc đó có thể Admin đã chạy file SQL)
+  if (stockRpcUnavailableAt && Date.now() - stockRpcUnavailableAt < 10 * 60 * 1000) return 'unavailable';
+  const { error } = await supabase.rpc(fnName, params);
+  if (!error) {
+    stockRpcUnavailableAt = 0;
+    return 'ok';
+  }
+  const code = (error as any).code || '';
+  const message = String((error as any).message || '');
+  if (code === 'PGRST202' || code === '42883' || /could not find the function|does not exist/i.test(message)) {
+    stockRpcUnavailableAt = Date.now();
+    return 'unavailable';
+  }
+  // Lỗi khác (mạng...) -> KHÔNG chuyển sang cách cũ vì có thể server đã trừ kho rồi (tránh trừ 2 lần)
+  throw error;
+}
+
+/** Chuẩn hóa ghi chú món: bỏ thẻ ly cũ và gắn lại đúng thẻ ly theo công thức hiện hành */
+function buildItemNoteWithCup(rawNote: string, cupId?: string): string {
+  const clean = stripCupTag(rawNote);
+  if (!cupId) return clean;
+  return clean ? `${clean} [Ly chọn: ${cupId}]` : `[Ly chọn: ${cupId}]`;
+}
+
+/** Cột giá gốc / chương trình ưu đãi cho 1 dòng chi tiết hóa đơn (chỉ thêm khi món đang được giảm giá) */
+function promoDetailFields(item: any): Record<string, any> {
+  const price = Number(item?.unit_price ?? item?.price ?? item?.don_gia ?? 0);
+  const orig = Number(item?.original_price ?? item?.don_gia_goc ?? 0);
+  const promoId = item?.promo_id ?? item?.id_chuong_trinh;
+  if (!promoId || !(orig > price)) return {};
+  return { don_gia_goc: orig, id_chuong_trinh: promoId, ten_chuong_trinh: item?.promo_name ?? item?.ten_chuong_trinh ?? '' };
+}
+
+/** Thông tin ưu đãi đọc từ 1 dòng chi tiết hóa đơn trên Supabase */
+function promoInfoFromDetail(d: any): { original_price?: number; promo_id?: string; promo_name?: string } {
+  const orig = Number(d?.don_gia_goc || 0);
+  if (!d?.id_chuong_trinh || !(orig > 0)) return {};
+  return { original_price: orig, promo_id: d.id_chuong_trinh, promo_name: d.ten_chuong_trinh || '' };
+}
+
+function isMissingColumnError(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  return code === 'PGRST204' || code === '42703' || /column .* does not exist|could not find the '.*' column/i.test(String(error.message || ''));
+}
+
+function isMissingTableError(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  return code === '42P01' || code === 'PGRST205' || /could not find the table|relation .* does not exist/i.test(String(error.message || ''));
+}
+
+/** Ghi bảng sanpham. Supabase Hóc Môn chưa chạy file SQL nâng cấp (thiếu cột gia_mang_ve / gia_ngoi_lai)
+ *  -> tự bỏ 2 cột giá đó rồi ghi lại, Admin vẫn thêm / sửa món bình thường */
+async function writeProductRow<T>(row: Record<string, any>, run: (r: Record<string, any>) => PromiseLike<T>): Promise<T> {
+  const result: any = await run(row);
+  if (result?.error && isMissingColumnError(result.error) && ('gia_mang_ve' in row || 'gia_ngoi_lai' in row)) {
+    const { gia_mang_ve, gia_ngoi_lai, ...rest } = row;
+    return run(rest);
+  }
+  return result;
+}
+
+/** Chèn chi tiết hóa đơn. Chưa chạy file SQL v3 (thiếu cột giá gốc) -> tự bỏ cột ưu đãi rồi chèn lại, không bao giờ mất món */
+async function insertOrderDetails(rows: any[]) {
+  const result = await supabase!.from('hoadondetail').insert(rows);
+  if (result.error && isMissingColumnError(result.error) && rows.some(r => 'don_gia_goc' in r)) {
+    return supabase!.from('hoadondetail').insert(
+      rows.map(({ don_gia_goc, id_chuong_trinh, ten_chuong_trinh, ...rest }) => rest)
+    );
+  }
+  return result;
+}
+
+export function getCupLabel(cupId?: string): string {
+  if (cupId === 'ing_lyden') return '☕ Ly Đen';
+  if (cupId === 'ing_lyhoavan') return '🌸 Hoa Văn';
+  if (cupId === 'ing_lytrang') return '🥤 Ly Trắng';
+  if (cupId === 'ing_lytratac') return '🍋 Trà Tắc';
+  if (cupId === CUP_NONE) return '🚫 Không ly';
+  return '';
+}
+
+/** Màu nút ly trên POS */
+export function getCupBadgeClass(cupId?: string): string {
+  if (cupId === 'ing_lyden') return 'bg-stone-800 text-white border-stone-900';
+  if (cupId === 'ing_lyhoavan') return 'bg-pink-100 text-pink-700 border-pink-300';
+  if (cupId === 'ing_lytratac') return 'bg-lime-50 text-lime-800 border-lime-300';
+  if (cupId === CUP_NONE) return 'bg-gray-100 text-gray-500 border-gray-300 border-dashed';
+  return 'bg-white text-sky-700 border-sky-300';
+}
 
 const mapTableToClient = (t: any) => t ? {
   id: t.id,
@@ -1117,6 +1677,8 @@ const mapProductToClient = (p: any) => p ? {
   category_id: p.id_danh_muc,
   name: p.ten_san_pham,
   price: Number(p.don_gia),
+  takeaway_price: p.gia_mang_ve !== null && p.gia_mang_ve !== undefined ? Number(p.gia_mang_ve) : Number(p.don_gia),
+  dinein_price: p.gia_ngoi_lai !== null && p.gia_ngoi_lai !== undefined ? Number(p.gia_ngoi_lai) : Number(p.don_gia),
   cost_price: Number(p.gia_von),
   image_url: p.hinh_anh,
   status: p.trang_thai,
@@ -1139,6 +1701,9 @@ const mapOrderToClient = (o: any) => {
     }
   }
 
+  const isKitchenDone = Boolean(orderNote && orderNote.includes('Đã pha chế'));
+  const cleanNote = orderNote ? orderNote.replace(/\[?Đã pha chế\]?/gi, '').trim() : '';
+
   return {
     id: o.id,
     table_id: o.id_ban,
@@ -1149,9 +1714,37 @@ const mapOrderToClient = (o: any) => {
     payment_method: o.phuong_thuc_thanh_toan,
     created_at: o.ngay_tao,
     paid_at: o.ngay_thanh_toan,
-    notes: orderNote,
+    notes: cleanNote,
+    kitchen_done: isKitchenDone,
     tables: o.danhsachban ? { table_name: o.danhsachban.ten_ban } : null,
-    users: o.nguoidung ? { full_name: o.nguoidung.ho_ten } : null
+    users: o.nguoidung ? { full_name: o.nguoidung.ho_ten } : null,
+    order_items: o.hoadondetail && Array.isArray(o.hoadondetail) ? o.hoadondetail.map((d: any) => {
+      const unitPrice = Number(d.don_gia || d.unit_price || d.price || 0);
+      const qty = Number(d.so_luong || d.quantity || 1);
+      const sub = Number(d.thanh_tien || d.subtotal || (qty * unitPrice));
+      return {
+        id: d.id,
+        order_id: d.idhoadon || o.id,
+        product_id: d.idsp || d.product_id,
+        name: d.ten_san_pham || d.name || d.sanpham?.ten_san_pham || 'Món',
+        ten_san_pham: d.ten_san_pham || d.name || d.sanpham?.ten_san_pham || 'Món',
+        quantity: qty,
+        so_luong: qty,
+        unit_price: unitPrice,
+        price: unitPrice,
+        don_gia: unitPrice,
+        subtotal: sub,
+        thanh_tien: sub,
+        notes: d.ghi_chu || d.notes || '',
+        ghi_chu: d.ghi_chu || d.notes || '',
+        cup_id: resolveItemCupChoice(d.idsp || d.product_id, d.ten_san_pham || d.name || d.sanpham?.ten_san_pham, d.ghi_chu, d.cup_id),
+        ...promoInfoFromDetail(d),
+        products: {
+          name: d.ten_san_pham || d.name || d.sanpham?.ten_san_pham || 'Món',
+          image_url: d.sanpham?.hinh_anh || ''
+        }
+      };
+    }) : []
   };
 };
 
@@ -1159,15 +1752,18 @@ const mapOrderItemToClient = (oi: any) => oi ? {
   id: oi.id,
   order_id: oi.idhoadon,
   product_id: oi.idsp,
+  name: oi.ten_san_pham || oi.sanpham?.ten_san_pham || 'Món',
+  ten_san_pham: oi.ten_san_pham || oi.sanpham?.ten_san_pham || 'Món',
   quantity: oi.so_luong,
   unit_price: Number(oi.don_gia),
   subtotal: Number(oi.thanh_tien),
   ghi_chu: oi.ghi_chu || '',
   notes: oi.ghi_chu || '',
-  cup_id: oi.cup_id || (oi.ghi_chu && oi.ghi_chu.match(/\[Ly:\s*(ing_ly[a-z]+)\]/)?.[1]) || null,
+  cup_id: resolveItemCupChoice(oi.idsp, oi.ten_san_pham || oi.sanpham?.ten_san_pham, oi.ghi_chu, oi.cup_id),
+  ...promoInfoFromDetail(oi),
   cost_price: Number(oi.gia_von || 0),
   products: {
-    name: oi.ten_san_pham,
+    name: oi.ten_san_pham || oi.sanpham?.ten_san_pham || 'Món',
     image_url: oi.sanpham?.hinh_anh || ''
   }
 } : null;
@@ -1204,6 +1800,10 @@ const mapLeaveRequestToClient = (lr: any) => lr ? {
 // UNIFIED DATABASE SERVICE
 export const db = {
   // --- USERS (nguoidung) ---
+  // BẢO MẬT (file supabase/nang_cap_v3_bao_mat_uu_dai.sql):
+  // - Đăng nhập / kiểm tra phiên / quản lý nhân viên đều qua hàm trên server, app KHÔNG BAO GIỜ đọc mật khẩu.
+  // - Phiên đăng nhập là "mã phiên" (session_token), không còn lưu mật khẩu trong máy.
+  // - Chưa chạy file SQL v3: tự dùng cách cũ để app vẫn hoạt động bình thường.
     async validateUserSession(loggedUser: any): Promise<{ valid: boolean; user?: any; reason?: string }> {
     if (!loggedUser || (!loggedUser.id && !loggedUser.username)) return { valid: false, reason: 'no_user' };
 
@@ -1218,14 +1818,38 @@ export const db = {
     // Nếu có Supabase: chỉ kiểm tra khi Supabase kết nối THÀNH CÔNG VÀ CÓ DỮ LIỆU
     if (isSupabaseConfigured && supabase) {
       try {
+        // 1. Phiên kiểu mới: kiểm tra mã phiên trên server
+        if (loggedUser.session_token) {
+          const { data, error } = await supabase.rpc('ava_kiem_tra_phien', { p_token: loggedUser.session_token });
+          if (!error) {
+            return data?.ok
+              ? { valid: true, user: { ...mapUserToClient(data.user), session_token: loggedUser.session_token } }
+              : { valid: false, reason: 'session_expired' };
+          }
+          // Mất mạng / lỗi tạm thời: KHÔNG KICK!
+          if (!isMissingRpcError(error)) return { valid: true };
+        } else {
+          // 2. Máy đang đăng nhập từ trước (phiên kiểu cũ): đổi sang mã phiên, GIỮ NGUYÊN đăng nhập
+          const { data, error } = await supabase.rpc('ava_chuyen_phien_cu', {
+            p_user_id: loggedUser.id,
+            p_mat_khau: loggedUser.password ?? null
+          });
+          if (!error) {
+            if (data?.ok) return { valid: true, user: { ...mapUserToClient(data.user), session_token: data.token } };
+            // Tạm khóa do nhập sai: chưa kết luận, KHÔNG KICK
+            if (data?.ly_do === 'tam_khoa') return { valid: true };
+            return { valid: false, reason: data?.ly_do || 'invalid' };
+          }
+          if (!isMissingRpcError(error)) return { valid: true };
+        }
+
+        // 3. Chưa chạy file SQL v3 -> kiểm tra theo cách cũ
         const { data, error } = await supabase.from('nguoidung').select('*');
         if (!error && Array.isArray(data) && data.length > 0) {
           const remoteUsers = data.map(mapUserToClient).filter(Boolean) as any[];
-          // Cập nhật lại cache offline cho thiết bị
-          mockDb.setUsers(remoteUsers);
 
           // Tìm user theo id hoặc username
-          const validUser = remoteUsers.find(u => 
+          const validUser = remoteUsers.find(u =>
             u.id === loggedUser.id || (u.username === loggedUser.username && loggedUser.username !== 'admin')
           );
 
@@ -1234,7 +1858,7 @@ export const db = {
             return { valid: false, reason: 'deleted' };
           }
 
-          if (validUser.password && loggedUser.password && validUser.password !== loggedUser.password) {
+          if (!sessionPasswordMatches(loggedUser.password, validUser.password)) {
             // Mật khẩu THỰC SỰ đã bị Admin đổi trên Supabase
             return { valid: false, reason: 'password_changed' };
           }
@@ -1254,25 +1878,44 @@ export const db = {
   },
 
   async login(username: string, password: string) {
+    const cleanUsername = (username || '').trim();
     if (isSupabaseConfigured && supabase) {
+      // Đăng nhập kiểm tra trên server: server chỉ trả "đúng / sai" + mã phiên, không bao giờ trả mật khẩu
+      const { data: rpcData, error: rpcError } = await supabase.rpc('ava_dang_nhap', {
+        p_username: cleanUsername,
+        p_password: password
+      });
+      if (!rpcError) {
+        if (rpcData?.ok) return { ...mapUserToClient(rpcData.user), session_token: rpcData.token };
+        if (rpcData?.ly_do === 'tam_khoa') throw new Error(LOGIN_LOCKED_ERROR);
+        return null;
+      }
+      if (!isMissingRpcError(rpcError)) throw rpcError;
+
+      // Chưa chạy file SQL v3 -> đăng nhập theo cách cũ
       const { data, error } = await supabase
         .from('nguoidung')
         .select('*')
-        .eq('username', username)
-        .eq('password', password);
-      
-      if (!error && data && data.length > 0) {
-        return mapUserToClient(data[0]);
+        .eq('username', cleanUsername);
+
+      if (!error && data) {
+        const row = data.find((u: any) => verifyPassword(password, u.password));
+        if (!row) return null;
+        // Hóc Môn chưa bật nâng cấp bảo mật mật khẩu: giữ nguyên mật khẩu như đang lưu (không tự mã hóa),
+        // để các máy còn dùng APK / web bản cũ vẫn đăng nhập được bình thường.
+        return mapUserToClient(row) as any;
       }
+
     }
     const users = mockDb.getUsers();
-    const user = users.find(u => u.username === username && u.password === password);
+    const user = users.find(u => u.username === cleanUsername && verifyPassword(password, u.password));
     return user || null;
   },
 
   async getUsers() {
     if (isSupabaseConfigured && supabase) {
-      const { data, error } = await supabase.from('nguoidung').select('*');
+      // Chỉ lấy các cột không nhạy cảm (cột mật khẩu bị khóa từ bên ngoài)
+      const { data, error } = await supabase.from('nguoidung').select(PUBLIC_USER_COLUMNS);
       if (!error && data) {
         const mapped = data.map(mapUserToClient).filter(Boolean) as any[];
         mockDb.setUsers(mapped);
@@ -1282,8 +1925,38 @@ export const db = {
     return mockDb.getUsers();
   },
 
+  // Thêm / sửa / xóa nhân viên qua hàm trên server (chỉ Admin đang đăng nhập).
+  // Trả về 'missing' nếu chưa chạy file SQL v3 (dùng cách cũ).
+  async manageUserViaServer(action: 'tao' | 'sua' | 'xoa', id: string, fields: {
+    username?: string; email?: string; full_name?: string; role?: string; password?: string;
+  } = {}): Promise<any | 'missing'> {
+    if (!isSupabaseConfigured || !supabase) return 'missing';
+    const { data, error } = await supabase.rpc('ava_quan_ly_nhan_vien', {
+      p_token: getCurrentUser()?.session_token || '',
+      p_hanh_dong: action,
+      p_id: id,
+      p_username: fields.username ?? null,
+      p_email: fields.email ?? null,
+      p_ho_ten: fields.full_name ?? null,
+      p_vai_tro: fields.role ?? null,
+      p_mat_khau: fields.password ? String(fields.password) : null
+    });
+    if (error) {
+      if (isMissingRpcError(error)) return 'missing';
+      const message = String(error.message || '');
+      throw new Error(message.includes('Chỉ tài khoản Admin')
+        ? 'Phiên Admin chưa sẵn sàng, vui lòng đăng xuất rồi đăng nhập lại.'
+        : message || 'Không thể lưu thông tin nhân viên.');
+    }
+    return data?.user ? mapUserToClient(data.user) : true;
+  },
+
   async createUser(user: any) {
     const newUser = { id: user.id || generateShortId('u_'), ...user };
+    const viaServer = await this.manageUserViaServer('tao', newUser.id, newUser);
+    if (viaServer !== 'missing') return viaServer;
+
+    // Hóc Môn chưa bật nâng cấp bảo mật: lưu mật khẩu như cách cũ (máy bản cũ vẫn đăng nhập được)
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.from('nguoidung').insert([{
         id: newUser.id,
@@ -1293,8 +1966,10 @@ export const db = {
         ho_ten: newUser.full_name,
         vai_tro: newUser.role,
         ngay_tao: newUser.created_at || new Date().toISOString()
-      }]).select();
+      }]).select(PUBLIC_USER_COLUMNS);
       if (!error && data) return mapUserToClient(data[0]);
+      // Báo lỗi thật (ví dụ trùng mã đăng nhập / email) thay vì báo thành công giả
+      if (error) throw new Error(error.message || 'Không thể tạo tài khoản nhân viên.');
     }
     const users = mockDb.getUsers();
     users.push(newUser);
@@ -1303,16 +1978,21 @@ export const db = {
   },
 
   async updateUser(id: string, updates: any) {
+    const viaServer = await this.manageUserViaServer('sua', id, updates);
+    if (viaServer !== 'missing') return viaServer;
+
     if (isSupabaseConfigured && supabase) {
       const dbUpdates: any = {};
       if (updates.username !== undefined) dbUpdates.username = updates.username;
-      if (updates.password !== undefined) dbUpdates.password = updates.password;
+      // Hóc Môn chưa bật nâng cấp bảo mật: lưu mật khẩu như cách cũ (máy bản cũ vẫn đăng nhập được)
+      if (updates.password !== undefined && updates.password !== '') dbUpdates.password = String(updates.password);
       if (updates.email !== undefined) dbUpdates.email = updates.email;
       if (updates.full_name !== undefined) dbUpdates.ho_ten = updates.full_name;
       if (updates.role !== undefined) dbUpdates.vai_tro = updates.role;
 
-      const { data, error } = await supabase.from('nguoidung').update(dbUpdates).eq('id', id).select();
+      const { data, error } = await supabase.from('nguoidung').update(dbUpdates).eq('id', id).select(PUBLIC_USER_COLUMNS);
       if (!error && data) return mapUserToClient(data[0]);
+      if (error) throw new Error(error.message || 'Không thể cập nhật tài khoản nhân viên.');
     }
     const users = mockDb.getUsers();
     const index = users.findIndex(u => u.id === id);
@@ -1325,9 +2005,13 @@ export const db = {
   },
 
   async deleteUser(id: string) {
+    const viaServer = await this.manageUserViaServer('xoa', id);
+    if (viaServer !== 'missing') return true;
+
     if (isSupabaseConfigured && supabase) {
       const { error } = await supabase.from('nguoidung').delete().eq('id', id);
       if (!error) return true;
+      throw new Error(error.message || 'Không thể xóa nhân viên.');
     }
     const users = mockDb.getUsers();
     const filtered = users.filter(u => u.id !== id);
@@ -1337,11 +2021,13 @@ export const db = {
 
   // --- TABLES (danhsachban) ---
   async getTables(forceFresh = false) {
-    if (cachedTables && !forceFresh) return cachedTables;
+    const now = Date.now();
+    if (cachedTables && !forceFresh && (now - lastTablesFetchTime < 3000)) return cachedTables;
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.from('danhsachban').select('*');
       if (!error && data) {
         cachedTables = data.map(mapTableToClient).filter(Boolean).sort((a: any, b: any) => a.table_name.localeCompare(b.table_name)) as any[];
+        lastTablesFetchTime = Date.now();
         mockDb.setTables(cachedTables);
         return cachedTables;
       }
@@ -1479,11 +2165,12 @@ export const db = {
 
   // --- CATEGORIES (danhmuc) ---
   async getCategories() {
-    if (cachedCategories) return cachedCategories;
+    if (cachedCategories && Date.now() - lastCategoriesFetchTime < MENU_CACHE_TTL_MS) return cachedCategories;
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.from('danhmuc').select('*');
       if (!error && data) {
         cachedCategories = data.map(mapCategoryToClient).filter(Boolean).sort((a: any, b: any) => a.name.localeCompare(b.name)) as any[];
+        lastCategoriesFetchTime = Date.now();
         mockDb.setCategories(cachedCategories);
         return cachedCategories;
       }
@@ -1516,12 +2203,39 @@ export const db = {
   },
 
   // --- PRODUCTS (sanpham) ---
+  /**
+   * Tải ảnh món (đã nén) lên kho ảnh Supabase Storage, trả về đường link công khai của ảnh.
+   * Trả về null nếu kho ảnh chưa được tạo (chưa chạy file SQL nâng cấp) -> app dùng ảnh base64 như cũ.
+   */
+  async uploadProductImage(dataUrl: string): Promise<string | null> {
+    if (!isSupabaseConfigured || !supabase || !dataUrl.startsWith('data:image/')) return null;
+    try {
+      const blob = dataUrlToBlob(dataUrl);
+      const ext = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/png' ? 'png' : 'webp';
+      const path = `products/${Date.now()}-${generateShortId('')}.${ext}`;
+      const { error } = await supabase.storage.from(PRODUCT_IMAGE_BUCKET).upload(path, blob, {
+        contentType: blob.type,
+        cacheControl: '31536000',
+        upsert: false
+      });
+      if (error) {
+        console.warn('Chưa tải được ảnh lên kho ảnh, dùng ảnh nén lưu trực tiếp:', error.message);
+        return null;
+      }
+      return supabase.storage.from(PRODUCT_IMAGE_BUCKET).getPublicUrl(path).data.publicUrl || null;
+    } catch (err) {
+      console.warn('Lỗi tải ảnh lên kho ảnh:', err);
+      return null;
+    }
+  },
+
   async getProducts() {
-    if (cachedProducts) return cachedProducts;
+    if (cachedProducts && Date.now() - lastProductsFetchTime < MENU_CACHE_TTL_MS) return cachedProducts;
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.from('sanpham').select('*');
       if (!error && data) {
         cachedProducts = data.map(mapProductToClient).filter(Boolean) as any[];
+        lastProductsFetchTime = Date.now();
         mockDb.setProducts(cachedProducts);
         return cachedProducts;
       }
@@ -1529,20 +2243,213 @@ export const db = {
     return mockDb.getProducts();
   },
 
+  // --- CHƯƠNG TRÌNH ƯU ĐÃI (chuongtrinhuudai) ---
+  // Chưa chạy file SQL v3 (chưa có bảng) -> trả về danh sách rỗng, POS bán giá thường như cũ.
+  async getPromotions(force = false): Promise<Promotion[]> {
+    if (!force && cachedPromotions && Date.now() - lastPromotionsFetchTime < MENU_CACHE_TTL_MS) return cachedPromotions;
+    if (isSupabaseConfigured && supabase) {
+      const { data, error } = await supabase
+        .from('chuongtrinhuudai')
+        .select('*, chuongtrinhuudai_mon(*)')
+        .order('ngay_bat_dau', { ascending: false });
+      if (!error && data) {
+        promotionsTableMissing = false;
+        cachedPromotions = data.map(mapPromotionToClient);
+        lastPromotionsFetchTime = Date.now();
+        try { localStorage.setItem('ava_promotions', JSON.stringify(cachedPromotions)); } catch (_) {}
+        return cachedPromotions;
+      }
+      if (error && isMissingTableError(error)) {
+        promotionsTableMissing = true;
+        cachedPromotions = [];
+        lastPromotionsFetchTime = Date.now();
+        return [];
+      }
+    }
+    if (cachedPromotions) return cachedPromotions;
+    // Mất mạng: dùng bản lưu gần nhất trong máy
+    try {
+      const raw = typeof window !== 'undefined' ? localStorage.getItem('ava_promotions') : null;
+      if (raw) return JSON.parse(raw) as Promotion[];
+    } catch (_) {}
+    return [];
+  },
+
+  /** true nếu Supabase chưa có bảng chương trình ưu đãi (chưa chạy file SQL v3) */
+  isPromotionSetupMissing() {
+    return promotionsTableMissing;
+  },
+
+  // Lưu 1 dòng chương trình + danh sách món (dùng nội bộ)
+  async savePromotionRow(saved: Promotion): Promise<void> {
+    if (!isSupabaseConfigured || !supabase) {
+      const list = (await this.getPromotions(true)).filter(p => p.id !== saved.id);
+      list.unshift(saved);
+      cachedPromotions = list;
+      try { localStorage.setItem('ava_promotions', JSON.stringify(list)); } catch (_) {}
+      return;
+    }
+    const { error } = await supabase.from('chuongtrinhuudai').upsert({
+      id: saved.id,
+      ten: saved.name.trim(),
+      ngay_bat_dau: saved.start_date,
+      ngay_ket_thuc: saved.end_date,
+      gio_bat_dau: saved.start_time || null,
+      gio_ket_thuc: saved.end_time || null,
+      ap_dung_cho: saved.scope,
+      dang_bat: saved.enabled,
+      ghi_chu: saved.notes || null
+    });
+    if (error) {
+      if (isMissingTableError(error)) throw new Error('Supabase chưa có bảng ưu đãi. Vui lòng chạy file supabase/nang_cap_hocmon_tu_k300.sql trước.');
+      throw new Error(error.message || 'Không thể lưu chương trình ưu đãi.');
+    }
+    // Ghi danh sách món: thêm / cập nhật trước, sau đó mới xóa món bị bỏ ra (lỗi giữa chừng không làm mất món cũ)
+    const rows = saved.items.map(i => ({
+      id_chuong_trinh: saved.id,
+      id_san_pham: i.product_id,
+      kieu_giam: i.kind,
+      gia_tri: Number(i.value) || 0
+    }));
+    if (rows.length > 0) {
+      const { error: itemErr } = await supabase
+        .from('chuongtrinhuudai_mon')
+        .upsert(rows, { onConflict: 'id_chuong_trinh,id_san_pham' });
+      if (itemErr) throw new Error(itemErr.message || 'Không thể lưu danh sách món ưu đãi.');
+    }
+    let removeQuery = supabase.from('chuongtrinhuudai_mon').delete().eq('id_chuong_trinh', saved.id);
+    if (rows.length > 0) {
+      removeQuery = removeQuery.not('id_san_pham', 'in', `(${rows.map(r => `"${String(r.id_san_pham).replace(/"/g, '')}"`).join(',')})`);
+    }
+    const { error: removeErr } = await removeQuery;
+    if (removeErr) throw new Error(removeErr.message || 'Không thể cập nhật danh sách món ưu đãi.');
+  },
+
+  // Xóa hẳn các dòng chương trình theo mã (dùng nội bộ)
+  async deletePromotionRows(ids: string[]): Promise<void> {
+    if (isSupabaseConfigured && supabase) {
+      const { error } = await supabase.from('chuongtrinhuudai').delete().in('id', ids);
+      if (error) throw new Error(error.message || 'Không thể xóa chương trình ưu đãi.');
+    } else {
+      const list = (await this.getPromotions(true)).filter(p => !ids.includes(p.id));
+      cachedPromotions = list;
+      try { localStorage.setItem('ava_promotions', JSON.stringify(list)); } catch (_) {}
+    }
+  },
+
+  /**
+   * Lưu chương trình ưu đãi từ màn hình Admin.
+   * Món có giá MANG VỀ riêng -> lưu thêm bản "<id>_mv" chỉ áp dụng cho mang về,
+   * bản chính chuyển sang chỉ áp dụng cho ngồi lại (POS exe đang cài vẫn tính đúng, không cần build lại).
+   */
+  async savePromotion(promo: Promotion): Promise<Promotion> {
+    const id = promo.id || generateShortId('km_');
+    const companionId = id + TAKEAWAY_COMPANION_SUFFIX;
+    const timed = hasTimeWindow(promo);
+    const base: Promotion = {
+      ...promo,
+      id,
+      start_time: timed ? promo.start_time : null,
+      end_time: timed ? promo.end_time : null
+    };
+    const split = base.scope === 'tat_ca' && base.items.some(itemHasTakeawayOverride);
+    const plainItems = base.items.map(i => ({ product_id: i.product_id, kind: i.kind, value: Number(i.value) || 0 }));
+
+    if (split) {
+      await this.savePromotionRow({ ...base, scope: 'ngoi_lai', items: plainItems });
+      await this.savePromotionRow({
+        ...base,
+        id: companionId,
+        scope: 'mang_ve',
+        items: base.items.map(i => {
+          const rule = getItemRule(i, true);
+          return { product_id: i.product_id, kind: rule.kind, value: Number(rule.value) || 0 };
+        })
+      });
+    } else {
+      await this.savePromotionRow({ ...base, items: plainItems });
+      await this.deletePromotionRows([companionId]);
+    }
+    cachedPromotions = null;
+    broadcastRealtimeEvent('menu_update', { timestamp: Date.now() });
+    return base;
+  },
+
+  async setPromotionEnabled(id: string, enabled: boolean) {
+    const ids = [id, id + TAKEAWAY_COMPANION_SUFFIX];
+    if (isSupabaseConfigured && supabase) {
+      const { error } = await supabase.from('chuongtrinhuudai').update({ dang_bat: enabled }).in('id', ids);
+      if (error) throw new Error(error.message || 'Không thể cập nhật chương trình ưu đãi.');
+    } else {
+      const list = (await this.getPromotions(true)).map(p => ids.includes(p.id) ? { ...p, enabled } : p);
+      try { localStorage.setItem('ava_promotions', JSON.stringify(list)); } catch (_) {}
+    }
+    cachedPromotions = null;
+    broadcastRealtimeEvent('menu_update', { timestamp: Date.now() });
+    return true;
+  },
+
+  async deletePromotion(id: string) {
+    await this.deletePromotionRows([id, id + TAKEAWAY_COMPANION_SUFFIX]);
+    cachedPromotions = null;
+    broadcastRealtimeEvent('menu_update', { timestamp: Date.now() });
+    return true;
+  },
+
+  /** Thống kê các món đã bán theo chương trình ưu đãi (chỉ tính đơn đã thanh toán) */
+  async getPromotionStats(): Promise<{ [promoId: string]: { orders: number; quantity: number; revenue: number; savings: number } }> {
+    const stats: { [promoId: string]: { orders: number; quantity: number; revenue: number; savings: number } } = {};
+    if (!isSupabaseConfigured || !supabase) return stats;
+    const { data: details, error } = await supabase
+      .from('hoadondetail')
+      .select('idhoadon, so_luong, don_gia, don_gia_goc, thanh_tien, id_chuong_trinh')
+      .not('id_chuong_trinh', 'is', null);
+    if (error || !details || details.length === 0) return stats;
+
+    const orderIds = Array.from(new Set(details.map((d: any) => d.idhoadon)));
+    const paidIds = new Set<string>();
+    for (let i = 0; i < orderIds.length; i += 150) {
+      const { data: paid } = await supabase
+        .from('hoadon')
+        .select('id')
+        .in('id', orderIds.slice(i, i + 150))
+        .eq('trang_thai_thanh_toan', 'Đã thanh toán');
+      (paid || []).forEach((o: any) => paidIds.add(o.id));
+    }
+
+    const ordersPerPromo: { [promoId: string]: Set<string> } = {};
+    for (const d of details as any[]) {
+      if (!paidIds.has(d.idhoadon)) continue;
+      const pid = d.id_chuong_trinh;
+      const qty = Number(d.so_luong || 0);
+      if (!stats[pid]) stats[pid] = { orders: 0, quantity: 0, revenue: 0, savings: 0 };
+      if (!ordersPerPromo[pid]) ordersPerPromo[pid] = new Set();
+      ordersPerPromo[pid].add(d.idhoadon);
+      stats[pid].quantity += qty;
+      stats[pid].revenue += Number(d.thanh_tien || 0);
+      stats[pid].savings += Math.max(0, Number(d.don_gia_goc || 0) - Number(d.don_gia || 0)) * qty;
+    }
+    for (const pid in stats) stats[pid].orders = ordersPerPromo[pid].size;
+    return stats;
+  },
+
   async createProduct(product: any) {
     cachedProducts = null;
     if (isSupabaseConfigured && supabase) {
-      const { data, error } = await supabase.from('sanpham').insert([{
+      const sb = supabase;
+      const { data, error } = await writeProductRow({
         id: product.id || generateShortId('p_'),
         id_danh_muc: product.category_id,
         ten_san_pham: product.name,
         don_vi_tinh: product.don_vi_tinh || 'Ly',
         don_gia: product.price,
+        gia_mang_ve: product.takeaway_price ?? product.price,
+        gia_ngoi_lai: product.dinein_price ?? product.price,
         gia_von: product.cost_price,
         hinh_anh: product.image_url,
         mo_ta: product.mo_ta || '',
         trang_thai: product.status
-      }]).select();
+      }, r => sb.from('sanpham').insert([r]).select());
       if (!error && data) return mapProductToClient(data[0]);
     }
     const products = mockDb.getProducts();
@@ -1560,12 +2467,15 @@ export const db = {
       if (updates.name !== undefined) dbUpdates.ten_san_pham = updates.name;
       if (updates.don_vi_tinh !== undefined) dbUpdates.don_vi_tinh = updates.don_vi_tinh;
       if (updates.price !== undefined) dbUpdates.don_gia = updates.price;
+      if (updates.takeaway_price !== undefined) dbUpdates.gia_mang_ve = updates.takeaway_price;
+      if (updates.dinein_price !== undefined) dbUpdates.gia_ngoi_lai = updates.dinein_price;
       if (updates.cost_price !== undefined) dbUpdates.gia_von = updates.cost_price;
       if (updates.image_url !== undefined) dbUpdates.hinh_anh = updates.image_url;
       if (updates.mo_ta !== undefined) dbUpdates.mo_ta = updates.mo_ta;
       if (updates.status !== undefined) dbUpdates.trang_thai = updates.status;
 
-      const { data, error } = await supabase.from('sanpham').update(dbUpdates).eq('id', id).select();
+      const sb = supabase;
+      const { data, error } = await writeProductRow(dbUpdates, r => sb.from('sanpham').update(r).eq('id', id).select());
       if (!error && data) return mapProductToClient(data[0]);
     }
     const products = mockDb.getProducts();
@@ -1610,7 +2520,9 @@ export const db = {
   async createProductWithRecipe(
     productData: {
       name: string;
-      price: number;
+      price?: number;
+      takeaway_price?: number;
+      dinein_price?: number;
       category_id: string;
       image_url?: string;
       status: 'Còn hàng' | 'Hết hàng';
@@ -1632,21 +2544,23 @@ export const db = {
     }
     calculatedCost = Math.round(calculatedCost);
 
+    const takeawayPrice = Number(productData.takeaway_price ?? productData.price ?? 0);
+    const dineinPrice = Number(productData.dinein_price ?? productData.price ?? 0);
+
     if (isSupabaseConfigured && supabase) {
-      // 1. Tạo sản phẩm (dùng chính xác cột don_gia trong schema CSDL)
-      const { data: newProd, error: prodErr } = await supabase
-        .from('sanpham')
-        .insert([{
+      // 1. Tạo sản phẩm (dùng chính xác cột don_gia, gia_mang_ve, gia_ngoi_lai trong schema CSDL)
+      const sb = supabase;
+      const { data: newProd, error: prodErr } = await writeProductRow({
           id: prodId,
           ten_san_pham: productData.name.trim(),
-          don_gia: Number(productData.price),
+          don_gia: takeawayPrice,
+          gia_mang_ve: takeawayPrice,
+          gia_ngoi_lai: dineinPrice,
           gia_von: calculatedCost,
           id_danh_muc: productData.category_id,
           hinh_anh: productData.image_url || '/logo.jpg',
           trang_thai: productData.status
-        }])
-        .select()
-        .single();
+        }, r => sb.from('sanpham').insert([r]).select().single());
 
       if (prodErr) throw prodErr;
 
@@ -1674,7 +2588,9 @@ export const db = {
       const newProd = {
         id: prodId,
         name: productData.name.trim(),
-        price: Number(productData.price),
+        price: takeawayPrice,
+        takeaway_price: takeawayPrice,
+        dinein_price: dineinPrice,
         cost_price: calculatedCost,
         category_id: productData.category_id,
         image_url: productData.image_url || '/logo.jpg',
@@ -1708,7 +2624,9 @@ export const db = {
     productId: string,
     productData: {
       name: string;
-      price: number;
+      price?: number;
+      takeaway_price?: number;
+      dinein_price?: number;
       category_id: string;
       image_url?: string;
       status: 'Còn hàng' | 'Hết hàng';
@@ -1728,21 +2646,22 @@ export const db = {
     }
     calculatedCost = Math.round(calculatedCost);
 
+    const takeawayPrice = Number(productData.takeaway_price ?? productData.price ?? 0);
+    const dineinPrice = Number(productData.dinein_price ?? productData.price ?? 0);
+
     if (isSupabaseConfigured && supabase) {
-      // 1. Cập nhật thông tin món (dùng chính xác cột don_gia trong schema CSDL)
-      const { data: updatedProd, error: prodErr } = await supabase
-        .from('sanpham')
-        .update({
+      // 1. Cập nhật thông tin món (dùng chính xác cột don_gia, gia_mang_ve, gia_ngoi_lai trong schema CSDL)
+      const sb = supabase;
+      const { data: updatedProd, error: prodErr } = await writeProductRow({
           ten_san_pham: productData.name.trim(),
-          don_gia: Number(productData.price),
+          don_gia: takeawayPrice,
+          gia_mang_ve: takeawayPrice,
+          gia_ngoi_lai: dineinPrice,
           gia_von: calculatedCost,
           id_danh_muc: productData.category_id,
           hinh_anh: productData.image_url || '/logo.jpg',
           trang_thai: productData.status
-        })
-        .eq('id', productId)
-        .select()
-        .single();
+        }, r => sb.from('sanpham').update(r).eq('id', productId).select().single());
 
       if (prodErr) throw prodErr;
 
@@ -1771,7 +2690,9 @@ export const db = {
         products[pIdx] = {
           ...products[pIdx],
           name: productData.name.trim(),
-          price: Number(productData.price),
+          price: takeawayPrice,
+          takeaway_price: takeawayPrice,
+          dinein_price: dineinPrice,
           cost_price: calculatedCost,
           category_id: productData.category_id,
           image_url: productData.image_url || '/logo.jpg',
@@ -1808,7 +2729,7 @@ export const db = {
           *,
           danhsachban (ten_ban),
           nguoidung (ho_ten),
-          hoadondetail (id, ghi_chu)
+          hoadondetail (*)
         `)
         .eq('trang_thai_thanh_toan', 'Chưa thanh toán')
         .order('ngay_tao', { ascending: false });
@@ -1830,7 +2751,450 @@ export const db = {
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
   },
 
-  async getOrders() {
+  // Tải danh sách đơn hàng gần đây (cả đã thanh toán & chưa thanh toán) cho Bếp / Barista (Loại bỏ các đơn đã hủy & đơn đã xong pha chế)
+  async getRecentOrders(limit = 40) {
+    if (isSupabaseConfigured && supabase) {
+      const { data, error } = await supabase
+        .from('hoadon')
+        .select(`
+          *,
+          danhsachban (ten_ban),
+          nguoidung (ho_ten),
+          hoadondetail (*)
+        `)
+        .neq('trang_thai_thanh_toan', 'Đã hủy')
+        .neq('trang_thai_thanh_toan', 'Chờ duyệt hủy')
+        .or('ghi_chu.is.null,ghi_chu.not.ilike.*Đã pha chế*')
+        .order('ngay_tao', { ascending: false })
+        .limit(limit);
+
+      if (!error && data) {
+        return data.map(mapOrderToClient).filter(Boolean) as any[];
+      }
+    }
+    const orders = mockDb.getOrders();
+    const tables = mockDb.getTables();
+    const users = mockDb.getUsers();
+    return orders
+      .filter(o => o.payment_status !== 'Đã hủy' && (o as any).payment_status !== 'Chờ duyệt hủy' && !(o.notes?.includes('Đã pha chế')))
+      .slice(0, limit)
+      .map(order => ({
+        ...order,
+        tables: tables.find(t => t.id === order.table_id) || null,
+        users: users.find(u => u.id === order.staff_id) || null
+      }))
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  },
+
+  // Đánh dấu đơn hàng bếp / barista đã pha chế xong (Lưu vĩnh viễn vào DB để khi cài lại app POS không bị hiện lại)
+  async markKitchenOrderDone(orderId: string) {
+    if (isSupabaseConfigured && supabase) {
+      const { data: current } = await supabase
+        .from('hoadon')
+        .select('ghi_chu')
+        .eq('id', orderId)
+        .maybeSingle();
+
+      let newNote = '[Đã pha chế]';
+      if (current?.ghi_chu) {
+        if (!current.ghi_chu.includes('Đã pha chế')) {
+          newNote = `${current.ghi_chu.trim()} [Đã pha chế]`;
+        } else {
+          newNote = current.ghi_chu;
+        }
+      }
+
+      await supabase
+        .from('hoadon')
+        .update({ ghi_chu: newNote })
+        .eq('id', orderId);
+
+      broadcastRealtimeEvent('order_update');
+      return true;
+    } else {
+      const orders = mockDb.getOrders();
+      const idx = orders.findIndex(o => o.id === orderId);
+      if (idx !== -1) {
+        const curNote = orders[idx].notes || '';
+        if (!curNote.includes('Đã pha chế')) {
+          orders[idx].notes = `${curNote.trim()} [Đã pha chế]`.trim();
+          mockDb.setOrders(orders);
+        }
+      }
+      broadcastRealtimeEvent('order_update');
+      return true;
+    }
+  },
+
+  // Chuyển bàn: Chuyển toàn bộ đơn hàng từ bàn nguồn sang bàn đích (bàn đích phải đang trống)
+  async transferTable(fromTableId: string, toTableId: string, orderId: string) {
+    if (isSupabaseConfigured && supabase) {
+      // 1. Cập nhật id_ban của hóa đơn sang bàn mới
+      const { error: orderErr } = await supabase
+        .from('hoadon')
+        .update({ id_ban: toTableId })
+        .eq('id', orderId);
+      if (orderErr) throw orderErr;
+
+      // 2. Chuyển bàn cũ về 'Trống' (nếu không phải Khách mang về)
+      const { data: fromTable } = await supabase.from('danhsachban').select('ten_ban').eq('id', fromTableId).maybeSingle();
+      if (fromTable?.ten_ban !== 'Khách mang về') {
+        await supabase.from('danhsachban').update({ trang_thai: 'Trống' }).eq('id', fromTableId);
+      }
+
+      // 3. Chuyển bàn mới thành 'Đang phục vụ' (nếu không phải Khách mang về)
+      const { data: toTable } = await supabase.from('danhsachban').select('ten_ban').eq('id', toTableId).maybeSingle();
+      if (toTable?.ten_ban !== 'Khách mang về') {
+        await supabase.from('danhsachban').update({ trang_thai: 'Đang phục vụ' }).eq('id', toTableId);
+      }
+
+      cachedTables = null;
+      lastTablesFetchTime = 0;
+      broadcastRealtimeEvent('order_update');
+      broadcastRealtimeEvent('table_update');
+      return true;
+    }
+
+    // Mock DB Fallback
+    const orders = mockDb.getOrders();
+    const tables = mockDb.getTables();
+    const order = orders.find(o => o.id === orderId);
+    if (order) {
+      order.table_id = toTableId;
+      mockDb.setOrders(orders);
+    }
+    const fromT = tables.find(t => t.id === fromTableId);
+    if (fromT && fromT.table_name !== 'Khách mang về') {
+      fromT.status = 'Trống';
+    }
+    const toT = tables.find(t => t.id === toTableId);
+    if (toT && toT.table_name !== 'Khách mang về') {
+      toT.status = 'Đang phục vụ';
+    }
+    mockDb.setTables(tables);
+    broadcastRealtimeEvent('order_update');
+    broadcastRealtimeEvent('table_update');
+    return true;
+  },
+
+  // Đồng bộ/Cập nhật toàn bộ món ăn trong đơn chưa thanh toán (khi thêm món/xóa món của bàn đang phục vụ)
+  async syncUnpaidOrder(orderId: string, orderData: { total_amount: number; discount?: number; notes?: string; items: any[]; kitchen_done?: boolean }) {
+    const { total_amount, discount = 0, notes = '', items, kitchen_done = false } = orderData;
+    if (isSupabaseConfigured && supabase) {
+      // Giữ lại dấu "[Đã pha chế]" nếu quầy pha chế đã làm xong và không có món mới gọi thêm,
+      // tránh việc đơn đã làm xong bị hiện lại ở cột "Đang pha chế" mỗi khi cập nhật/thanh toán.
+      const cleanNotes = notes.replace(/\[?Đã pha chế\]?/gi, '').trim();
+      const headerNote = kitchen_done ? `${cleanNotes} [Đã pha chế]`.trim() : cleanNotes;
+
+      const productIds = Array.from(new Set(items.map(i => i.product_id).filter(Boolean)));
+      const [oldDetailsResult, productsResult, recipes] = await Promise.all([
+        supabase.from('hoadondetail').select('id').eq('idhoadon', orderId),
+        productIds.length > 0
+          ? supabase.from('sanpham').select('id, gia_von').in('id', productIds)
+          : Promise.resolve({ data: [] as any[], error: null }),
+        this.getRecipes()
+      ]);
+      if (oldDetailsResult.error) throw oldDetailsResult.error;
+      const oldDetailIds = (oldDetailsResult.data || []).map((d: any) => d.id);
+      const dbProducts: any[] = productsResult.data || [];
+
+      const orderItemsToInsert = items.map(item => {
+        const dbProd = dbProducts.find(p => p.id === item.product_id);
+        const costPrice = dbProd ? Number(dbProd.gia_von || 0) : 0;
+        const rawNote = item.notes || item.ghi_chu || '';
+        const cupId = resolveItemCupChoice(item.product_id, item.name, rawNote, item.cup_id, recipes);
+        return {
+          id: generateShortId('item_'),
+          idhoadon: orderId,
+          idsp: item.product_id,
+          ten_san_pham: item.name || 'Sản phẩm',
+          don_vi_tinh: item.don_vi_tinh || 'Ly',
+          don_gia: item.price || item.unit_price || 0,
+          so_luong: item.quantity,
+          thanh_tien: item.subtotal,
+          ghi_chu: buildItemNoteWithCup(rawNote, cupId),
+          gia_von: costPrice,
+          ...promoDetailFields(item)
+        };
+      });
+
+      // 1. Chèn danh sách món MỚI trước. Nếu lỗi -> dừng lại, danh sách món cũ vẫn còn nguyên (không bao giờ mất món)
+      if (orderItemsToInsert.length > 0) {
+        const { error: insertErr } = await insertOrderDetails(orderItemsToInsert);
+        if (insertErr) throw insertErr;
+      }
+
+      // 2. Sau khi món mới đã lưu chắc chắn mới xóa các dòng món cũ
+      if (oldDetailIds.length > 0) {
+        const { error: deleteErr } = await supabase.from('hoadondetail').delete().in('id', oldDetailIds);
+        if (deleteErr) {
+          // Rollback: gỡ các dòng vừa chèn để không bị nhân đôi món
+          await supabase.from('hoadondetail').delete().in('id', orderItemsToInsert.map(i => i.id));
+          throw deleteErr;
+        }
+      }
+
+      // 3. Cập nhật tổng tiền, giảm giá, ghi chú của hóa đơn
+      const { error: headerErr } = await supabase
+        .from('hoadon')
+        .update({
+          tong_tien: total_amount,
+          giam_gia: discount,
+          ghi_chu: headerNote
+        })
+        .eq('id', orderId);
+      if (headerErr) throw headerErr;
+
+      cachedTables = null;
+      lastTablesFetchTime = 0;
+      broadcastRealtimeEvent('order_update');
+      broadcastRealtimeEvent('table_update');
+      return true;
+    }
+
+    // Mock DB Fallback
+    const orders = mockDb.getOrders();
+    const order = orders.find(o => o.id === orderId);
+    if (order) {
+      order.total_amount = total_amount;
+      order.giam_gia = discount;
+      order.notes = notes;
+      mockDb.setOrders(orders);
+    }
+    const orderItems = mockDb.getOrderItems().filter(oi => oi.order_id !== orderId);
+    const newItems = items.map(item => ({
+      id: generateShortId('item_'),
+      order_id: orderId,
+      product_id: item.product_id,
+      name: item.name,
+      quantity: item.quantity,
+      unit_price: item.price || item.unit_price,
+      subtotal: item.subtotal,
+      notes: item.notes || ''
+    }));
+    mockDb.setOrderItems([...orderItems, ...newItems]);
+    broadcastRealtimeEvent('order_update');
+    return true;
+  },
+
+  // Gộp Bàn: Gộp một hoặc nhiều bàn đang phục vụ vào bàn đích
+  async mergeTables(targetTableId: string, sourceTableIds: string[], targetOrderId: string) {
+    if (isSupabaseConfigured && supabase) {
+      // 1. Lấy thông tin đơn đích (giảm giá, ghi chú) và các món hiện tại của bàn đích
+      const [{ data: targetOrderRow, error: targetOrderErr }, { data: targetDetail, error: targetDetailErr }] = await Promise.all([
+        supabase.from('hoadon').select('giam_gia, ghi_chu').eq('id', targetOrderId).maybeSingle(),
+        supabase.from('hoadondetail').select('*').eq('idhoadon', targetOrderId)
+      ]);
+      if (targetOrderErr) throw targetOrderErr;
+      if (targetDetailErr) throw targetDetailErr;
+
+      const targetItems = (targetDetail || []).map((i: any) => ({
+        product_id: i.idsp,
+        name: i.ten_san_pham,
+        don_vi_tinh: i.don_vi_tinh,
+        price: Number(i.don_gia || 0),
+        quantity: Number(i.so_luong || 1),
+        subtotal: Number(i.thanh_tien || 0),
+        notes: i.ghi_chu || '',
+        ...promoInfoFromDetail(i)
+      }));
+
+      // 2. Gom món từ các bàn nguồn (CHỈ đơn 'Chưa thanh toán'; tuyệt đối không đụng đơn đã thanh toán / chờ duyệt hủy)
+      const sourceOrderIds: string[] = [];
+      for (const sourceId of sourceTableIds) {
+        const { data: sourceOrders, error: sourceErr } = await supabase
+          .from('hoadon')
+          .select('id')
+          .eq('id_ban', sourceId)
+          .eq('trang_thai_thanh_toan', 'Chưa thanh toán')
+          .order('ngay_tao', { ascending: false });
+        if (sourceErr) throw sourceErr;
+
+        for (const sOrder of (sourceOrders || [])) {
+          if (sOrder.id === targetOrderId) continue;
+          const { data: sDetails, error: sDetailErr } = await supabase
+            .from('hoadondetail')
+            .select('*')
+            .eq('idhoadon', sOrder.id);
+          if (sDetailErr) throw sDetailErr;
+
+          for (const sItem of (sDetails || [])) {
+            const existing = targetItems.find(
+              (ti: any) => ti.product_id === sItem.idsp && (ti.notes || '') === (sItem.ghi_chu || '') &&
+                Number(ti.price || 0) === Number(sItem.don_gia || 0)
+            );
+            if (existing) {
+              existing.quantity += Number(sItem.so_luong || 1);
+              existing.subtotal += Number(sItem.thanh_tien || 0);
+            } else {
+              targetItems.push({
+                product_id: sItem.idsp,
+                name: sItem.ten_san_pham,
+                don_vi_tinh: sItem.don_vi_tinh,
+                price: Number(sItem.don_gia || 0),
+                quantity: Number(sItem.so_luong || 1),
+                subtotal: Number(sItem.thanh_tien || 0),
+                notes: sItem.ghi_chu || '',
+                ...promoInfoFromDetail(sItem)
+              });
+            }
+          }
+          sourceOrderIds.push(sOrder.id);
+        }
+      }
+
+      // 3. LƯU ĐƠN ĐÍCH TRƯỚC (giữ nguyên giảm giá & ghi chú của bàn đích). Lỗi -> dừng, đơn nguồn còn nguyên
+      const subtotal = targetItems.reduce((sum: number, i: any) => sum + (Number(i.subtotal) || 0), 0);
+      const discount = Math.min(subtotal, Number(targetOrderRow?.giam_gia || 0));
+      const totalAmount = Math.max(0, subtotal - discount);
+      await this.syncUnpaidOrder(targetOrderId, {
+        total_amount: totalAmount,
+        discount,
+        notes: (targetOrderRow?.ghi_chu || '').replace(/\[?Đã pha chế\]?/gi, '').trim(),
+        items: targetItems
+      });
+
+      // 4. Sau khi đơn đích đã lưu chắc chắn mới đóng các đơn nguồn và trả bàn nguồn
+      for (const sourceOrderId of sourceOrderIds) {
+        await supabase
+          .from('hoadon')
+          .update({
+            trang_thai_thanh_toan: 'Đã hủy',
+            ghi_chu: `Đã gộp vào đơn #${targetOrderId.slice(0, 8)}`
+          })
+          .eq('id', sourceOrderId)
+          .eq('trang_thai_thanh_toan', 'Chưa thanh toán');
+      }
+      for (const sourceId of sourceTableIds) {
+        if (sourceId !== targetTableId) {
+          await this.releaseTableIfFree(sourceId).catch(err => console.error('Lỗi trả bàn nguồn:', err));
+        }
+      }
+
+      cachedTables = null;
+      lastTablesFetchTime = 0;
+      broadcastRealtimeEvent('order_update');
+      broadcastRealtimeEvent('table_update');
+      return { totalAmount, discount, items: targetItems };
+    }
+
+    // Mock DB Fallback
+    const orders = mockDb.getOrders();
+    const tables = mockDb.getTables();
+    const targetOrder = orders.find(o => o.id === targetOrderId);
+    const allOrderItems = mockDb.getOrderItems();
+
+    const targetItems = allOrderItems.filter(i => i.order_id === targetOrderId).map(i => ({
+      product_id: i.product_id,
+      name: i.name,
+      price: i.price,
+      quantity: i.quantity,
+      subtotal: i.subtotal,
+      notes: i.notes || ''
+    }));
+
+    for (const sourceId of sourceTableIds) {
+      const sourceOrder = orders.find(o => o.table_id === sourceId && o.payment_status !== 'Đã thanh toán' && o.payment_status !== 'Đã hủy');
+      if (sourceOrder) {
+        const sourceItems = allOrderItems.filter(i => i.order_id === sourceOrder.id);
+        for (const sItem of sourceItems) {
+          const existing = targetItems.find(ti => ti.product_id === sItem.product_id && (ti.notes || '') === (sItem.notes || ''));
+          if (existing) {
+            existing.quantity += sItem.quantity;
+            existing.subtotal += sItem.subtotal;
+          } else {
+            targetItems.push({ ...sItem });
+          }
+        }
+        sourceOrder.payment_status = 'Đã hủy';
+        sourceOrder.notes = `Đã gộp vào đơn #${targetOrderId.slice(0, 8)}`;
+      }
+      const sT = tables.find(t => t.id === sourceId);
+      if (sT && sT.table_name !== 'Khách mang về') {
+        sT.status = 'Trống';
+      }
+    }
+
+    const totalAmount = targetItems.reduce((sum, i) => sum + (Number(i.subtotal) || 0), 0);
+    if (targetOrder) {
+      targetOrder.total_amount = totalAmount;
+    }
+    mockDb.setOrders(orders);
+    mockDb.setTables(tables);
+    broadcastRealtimeEvent('order_update');
+    broadcastRealtimeEvent('table_update');
+    return { totalAmount, items: targetItems };
+  },
+
+  /**
+   * Tải hóa đơn THEO KHOẢNG NGÀY (giờ Việt Nam) thay vì toàn bộ lịch sử - dùng cho Admin & Báo cáo ca.
+   * - Lấy đơn TẠO hoặc THANH TOÁN trong khoảng ngày (thêm lề 1 ngày mỗi bên, màn hình tự lọc chính xác như cũ)
+   * - Luôn kèm mọi đơn đang "Chờ duyệt hủy" (dù thuộc ngày nào) để Admin duyệt
+   * - Trả về luôn danh sách món của các đơn đó (không phải tải toàn bộ bảng chi tiết hóa đơn)
+   */
+  async getOrdersForRange(startDateVN: string, endDateVN: string): Promise<{ orders: any[]; items: any[] }> {
+    if (!isSupabaseConfigured || !supabase) {
+      const orders = await this.getOrders();
+      return { orders, items: mockDb.getOrderItems() };
+    }
+    const sb = supabase;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const startIso = new Date(new Date(`${startDateVN}T00:00:00+07:00`).getTime() - DAY_MS).toISOString();
+    const endIso = new Date(new Date(`${endDateVN}T23:59:59.999+07:00`).getTime() + DAY_MS).toISOString();
+    const selectCols = `
+      *,
+      danhsachban (ten_ban),
+      nguoidung (ho_ten),
+      hoadondetail (*)
+    `;
+
+    const fetchAllPages = async (applyFilter: (q: any) => any): Promise<any[]> => {
+      const rows: any[] = [];
+      const step = 1000;
+      for (let from = 0; ; from += step) {
+        const { data, error } = await applyFilter(sb.from('hoadon').select(selectCols))
+          .order('ngay_tao', { ascending: false })
+          .order('id', { ascending: true })
+          .range(from, from + step - 1);
+        if (error) throw error;
+        rows.push(...(data || []));
+        if (!data || data.length < step) break;
+      }
+      return rows;
+    };
+
+    const [inRange, pendingByStatus, pendingByNote] = await Promise.all([
+      fetchAllPages(q => q.or(
+        `and(ngay_tao.gte.${startIso},ngay_tao.lte.${endIso}),and(ngay_thanh_toan.gte.${startIso},ngay_thanh_toan.lte.${endIso})`
+      )),
+      fetchAllPages(q => q.eq('trang_thai_thanh_toan', 'Chờ duyệt hủy')),
+      fetchAllPages(q => q.ilike('ghi_chu', '%Chờ duyệt hủy%'))
+    ]);
+
+    const byId = new Map<string, any>();
+    [...inRange, ...pendingByStatus, ...pendingByNote].forEach(row => byId.set(row.id, row));
+    const rawOrders = Array.from(byId.values()).sort(
+      (a, b) => new Date(b.ngay_tao).getTime() - new Date(a.ngay_tao).getTime()
+    );
+
+    const orders = rawOrders.map(mapOrderToClient).filter(Boolean) as any[];
+    const items = rawOrders.flatMap(o => (o.hoadondetail || []).map((d: any) => ({
+      ...mapOrderItemToClient({ ...d, idhoadon: d.idhoadon || o.id }),
+      products: { name: d.ten_san_pham || '', image_url: '' }
+    })));
+    return { orders, items };
+  },
+
+  async getOrders(): Promise<any[]> {
+    // Nhiều màn hình cùng gọi một lúc (Admin + Báo cáo + realtime) -> dùng chung 1 lượt tải đang chạy
+    if (ordersInFlight) return ordersInFlight;
+    ordersInFlight = this.fetchAllOrders().finally(() => {
+      ordersInFlight = null;
+    });
+    return ordersInFlight;
+  },
+
+  async fetchAllOrders(): Promise<any[]> {
     if (isSupabaseConfigured && supabase) {
       let allOrders: any[] = [];
       let from = 0;
@@ -1842,9 +3206,10 @@ export const db = {
             *,
             danhsachban (ten_ban),
             nguoidung (ho_ten),
-            hoadondetail (id, ghi_chu)
+            hoadondetail (*)
           `)
           .order('ngay_tao', { ascending: false })
+          .order('id', { ascending: true })
           .range(from, from + step - 1);
 
         if (error || !data || data.length === 0) break;
@@ -1866,14 +3231,13 @@ export const db = {
 
   async getOrderItems(orderId: string) {
     if (isSupabaseConfigured && supabase) {
+      // Không tải kèm ảnh sản phẩm (ảnh lưu dạng base64 rất nặng, chi tiết đơn không hiển thị ảnh)
       const { data, error } = await supabase
         .from('hoadondetail')
-        .select(`
-          *,
-          sanpham (hinh_anh)
-        `)
+        .select('*')
         .eq('idhoadon', orderId);
       if (!error && data) return data.map(mapOrderItemToClient).filter(Boolean) as any[];
+      if (error) throw error;
     }
     const items = mockDb.getOrderItems();
     const products = mockDb.getProducts();
@@ -1881,8 +3245,12 @@ export const db = {
       .filter(item => item.order_id === orderId)
       .map(item => {
         const product = products.find(p => p.id === item.product_id);
+        const cupId = resolveItemCupChoice(item.product_id, item.name || product?.name, item.notes, item.cup_id);
         return {
           ...item,
+          cup_id: cupId,
+          notes: item.notes || buildItemNoteWithCup('', cupId),
+          ghi_chu: item.notes || buildItemNoteWithCup('', cupId),
           products: product ? {
             name: product.name,
             image_url: product.image_url
@@ -1899,7 +3267,7 @@ export const db = {
           *,
           danhsachban (ten_ban),
           nguoidung (ho_ten),
-          hoadondetail (id, ghi_chu)
+          hoadondetail (*)
         `)
         .eq('id_ban', tableId)
         .eq('trang_thai_thanh_toan', 'Chưa thanh toán')
@@ -1907,11 +3275,12 @@ export const db = {
         .limit(1)
         .maybeSingle();
 
-      if (error || !data) return null;
+      if (error) throw error;
+      if (!data) return null;
       const mappedOrder = mapOrderToClient(data);
       if (!mappedOrder) return null;
-      const items = await this.getOrderItems(mappedOrder.id);
-      return { order: mappedOrder, items };
+      // Chi tiết món đã được nạp kèm trong cùng 1 truy vấn, không cần gọi thêm lần nữa
+      return { order: mappedOrder, items: mappedOrder.order_items || [] };
     }
 
     const orders = mockDb.getOrders();
@@ -1929,18 +3298,29 @@ export const db = {
     return { order: fullOrder, items };
   },
 
-  async getAllOrderItems() {
+  async getAllOrderItems(): Promise<any[]> {
+    if (orderItemsInFlight) return orderItemsInFlight;
+    orderItemsInFlight = this.fetchAllOrderItems().finally(() => {
+      orderItemsInFlight = null;
+    });
+    return orderItemsInFlight;
+  },
+
+  async fetchAllOrderItems(): Promise<any[]> {
     if (isSupabaseConfigured && supabase) {
       let allItems: any[] = [];
       let from = 0;
       const step = 1000;
       while (true) {
+        // Chỉ lấy tên sản phẩm, KHÔNG tải ảnh base64 cho từng dòng món đã bán (gây nghẽn mạng nghiêm trọng)
+        // Bắt buộc sắp xếp theo id để phân trang ổn định (không trùng / không sót dòng giữa các trang)
         const { data, error } = await supabase
           .from('hoadondetail')
           .select(`
             *,
-            sanpham (ten_san_pham, hinh_anh)
+            sanpham (ten_san_pham)
           `)
+          .order('id', { ascending: true })
           .range(from, from + step - 1);
 
         if (error || !data || data.length === 0) break;
@@ -1954,7 +3334,7 @@ export const db = {
           ...mapOrderItemToClient(oi),
           products: {
             name: oi.sanpham?.ten_san_pham || oi.ten_san_pham || '',
-            image_url: oi.sanpham?.hinh_anh || ''
+            image_url: ''
           }
         })).filter(Boolean) as any[];
       }
@@ -1962,73 +3342,73 @@ export const db = {
     return mockDb.getOrderItems();
   },
 
-  async createOrder(orderData: { table_id: string; staff_id: string; total_amount: number; discount?: number; notes?: string; items: any[] }) {
-    const { table_id, staff_id, total_amount, discount = 0, notes = '', items } = orderData;
+  /**
+   * Tạo đơn hàng mới.
+   * - Mặc định: nếu bàn (không phải mang về) đang có đơn chưa thanh toán thì CỘNG DỒN món vào đơn đó (order từ điện thoại).
+   * - force_new = true: luôn tạo đơn riêng biệt (dùng cho Tách bill / Thanh toán ngay tại quầy),
+   *   tránh trường hợp phần tách bị gộp ngược vào đơn gốc rồi thanh toán nhầm cả bàn.
+   * - kitchen_done = true: các món đã được pha chế trước đó (tách từ đơn đã làm xong), không hiện lại ở quầy pha chế.
+   */
+  async createOrder(orderData: { id?: string; table_id: string; staff_id: string; total_amount: number; discount?: number; notes?: string; items: any[]; force_new?: boolean; kitchen_done?: boolean }) {
+    const { id: customId, table_id, staff_id, total_amount, discount = 0, notes = '', items, force_new = false, kitchen_done = false } = orderData;
     const createdAt = new Date().toISOString();
 
     if (isSupabaseConfigured && supabase) {
-      const productIds = items.map(item => item.product_id);
+      const productIds = Array.from(new Set(items.map(item => item.product_id).filter(Boolean)));
 
-      const [productsResult, tableResult, unpaidResult] = await Promise.all([
-        supabase.from('sanpham').select('id, gia_von').in('id', productIds),
+      const [productsResult, tableResult, unpaidResult, recipes] = await Promise.all([
+        productIds.length > 0
+          ? supabase.from('sanpham').select('id, gia_von').in('id', productIds)
+          : Promise.resolve({ data: [] as any[], error: null }),
         supabase.from('danhsachban').select('ten_ban').eq('id', table_id).maybeSingle(),
-        supabase.from('hoadon')
-          .select('*')
-          .eq('id_ban', table_id)
-          .eq('trang_thai_thanh_toan', 'Chưa thanh toán')
-          .order('ngay_tao', { ascending: false })
-          .limit(1)
-          .maybeSingle()
+        force_new
+          ? Promise.resolve({ data: null as any, error: null })
+          : supabase.from('hoadon')
+              .select('*')
+              .eq('id_ban', table_id)
+              .eq('trang_thai_thanh_toan', 'Chưa thanh toán')
+              .order('ngay_tao', { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+        this.getRecipes()
       ]);
 
-      const dbProducts = productsResult.data || [];
+      const dbProducts: any[] = productsResult.data || [];
       const tableData = tableResult.data;
       const existingUnpaidOrder = unpaidResult.data;
       const isTakeaway = tableData?.ten_ban === 'Khách mang về' || table_id === 'tb_mangve';
 
-      if (!isTakeaway && existingUnpaidOrder) {
+      if (!force_new && !isTakeaway && existingUnpaidOrder) {
         const existingOrderId = existingUnpaidOrder.id;
         const newTotalAmount = Number(existingUnpaidOrder.tong_tien || 0) + total_amount;
         const newDiscount = Number(existingUnpaidOrder.giam_gia || 0) + discount;
 
-        const [updateOrderResult, detailsResult] = await Promise.all([
-          supabase
-            .from('hoadon')
-            .update({
-              tong_tien: newTotalAmount,
-              giam_gia: newDiscount
-            })
-            .eq('id', existingOrderId)
-            .select(`
-              *,
-              danhsachban (ten_ban),
-              nguoidung (ho_ten)
-            `)
-            .single(),
-          supabase
-            .from('hoadondetail')
-            .select('*')
-            .eq('idhoadon', existingOrderId)
-        ]);
+        const { data: existingDetailsData, error: detailsErr } = await supabase
+          .from('hoadondetail')
+          .select('*')
+          .eq('idhoadon', existingOrderId);
+        if (detailsErr) throw detailsErr;
 
-        if (updateOrderResult.error) {
-          console.error('Lỗi cập nhật hóa đơn cộng dồn:', updateOrderResult.error);
-          throw updateOrderResult.error;
-        }
-
-        const updatedOrder = updateOrderResult.data;
-        const existingDetails = detailsResult.data || [];
+        const existingDetails: any[] = existingDetailsData || [];
         const dbInserts: any[] = [];
         const dbUpdates: any[] = [];
 
         for (let idx = 0; idx < items.length; idx++) {
           const item = items[idx];
-          let itemNote = item.notes || '';
+          const rawNote = item.notes || item.ghi_chu || '';
+          let itemNote = buildItemNoteWithCup(rawNote, resolveItemCupChoice(item.product_id, item.name, rawNote, item.cup_id, recipes));
           if (idx === 0 && notes && !itemNote.includes('[Ghi chú đơn: ')) {
             itemNote = itemNote ? `${itemNote} [Ghi chú đơn: ${notes}]` : `[Ghi chú đơn: ${notes}]`;
           }
 
-          const matchedDetail = existingDetails.find(d => d.idsp === item.product_id && (d.ghi_chu || '') === itemNote);
+          // Cùng món + cùng đơn giá + cùng ghi chú/loại ly mới cộng dồn
+          // (món giá ưu đãi / giá thường, món đổi sang ly khác là các dòng riêng -> trừ kho đúng loại ly)
+          const stripOrderNote = (s: string) => (s || '').replace(/\s*\[Ghi chú đơn:[^\]]*\]/g, '').trim();
+          const matchedDetail = existingDetails.find(d =>
+            d.idsp === item.product_id &&
+            Number(d.don_gia || 0) === Number(item.unit_price || item.price || 0) &&
+            stripOrderNote(d.ghi_chu || '') === stripOrderNote(itemNote)
+          );
           const dbProd = dbProducts.find(p => p.id === item.product_id);
           const costPrice = dbProd ? Number(dbProd.gia_von || 0) : 0;
 
@@ -2056,25 +3436,63 @@ export const db = {
               so_luong: item.quantity,
               thanh_tien: item.subtotal,
               ghi_chu: itemNote,
-              gia_von: costPrice
+              gia_von: costPrice,
+              ...promoDetailFields(item)
             });
           }
         }
 
         const promises: any[] = [...dbUpdates];
         if (dbInserts.length > 0) {
-          promises.push(supabase.from('hoadondetail').insert(dbInserts));
+          promises.push(insertOrderDetails(dbInserts));
         }
-        if (promises.length > 0) {
-          await Promise.all(promises);
+        const detailResults = await Promise.all(promises);
+        const detailError = detailResults.find((r: any) => r?.error)?.error;
+        if (detailError) {
+          console.error('Lỗi cộng dồn món vào hóa đơn:', detailError);
+          throw detailError;
         }
+
+        // Món mới gọi thêm -> gỡ dấu "[Đã pha chế]" để đơn hiện lại cho quầy pha chế làm món mới
+        const existingHeaderNote: string = existingUnpaidOrder.ghi_chu || '';
+        const headerUpdate: any = { tong_tien: newTotalAmount, giam_gia: newDiscount };
+        if (existingHeaderNote.includes('Đã pha chế')) {
+          headerUpdate.ghi_chu = existingHeaderNote.replace(/\s*\[?Đã pha chế\]?/gi, '').trim();
+        }
+
+        const [updateOrderResult] = await Promise.all([
+          supabase
+            .from('hoadon')
+            .update(headerUpdate)
+            .eq('id', existingOrderId)
+            .select(`
+              *,
+              danhsachban (ten_ban),
+              nguoidung (ho_ten)
+            `)
+            .single(),
+          supabase.from('danhsachban').update({ trang_thai: 'Đang phục vụ' }).eq('id', table_id)
+        ]);
+
+        if (updateOrderResult.error) {
+          console.error('Lỗi cập nhật hóa đơn cộng dồn:', updateOrderResult.error);
+          throw updateOrderResult.error;
+        }
+        const updatedOrder = updateOrderResult.data;
+
+        cachedTables = null;
+        lastTablesFetchTime = 0;
+        broadcastRealtimeEvent('order_update');
+        broadcastRealtimeEvent('table_update');
+        broadcastRealtimeEvent('report_update');
 
         return mapOrderToClient(updatedOrder);
       }
 
-      const orderId = generateShortId('ord_');
+      const orderId = customId || generateShortId('ord_');
       const validStaffId = (staff_id && staff_id !== 'u1') ? staff_id : 'admin';
 
+      const headerNote = kitchen_done ? `${notes} [Đã pha chế]`.trim() : notes;
       const insertPayload: any = {
         id: orderId,
         id_ban: table_id,
@@ -2084,8 +3502,8 @@ export const db = {
         trang_thai_thanh_toan: 'Chưa thanh toán',
         ngay_tao: createdAt
       };
-      if (notes) {
-        insertPayload.ghi_chu = notes;
+      if (headerNote) {
+        insertPayload.ghi_chu = headerNote;
       }
 
       let { data: order, error: orderErr } = await supabase
@@ -2097,6 +3515,23 @@ export const db = {
           nguoidung (ho_ten)
         `)
         .single();
+
+      // Bấm lưu lại sau khi lần trước mạng bị ngắt giữa chừng (đơn đã lên server nhưng máy không nhận được phản hồi):
+      // dùng lại đúng đơn đó, tuyệt đối không tạo đơn trùng.
+      if (orderErr && customId && (orderErr as any).code === '23505') {
+        const [{ data: existingOrderRow }, { data: existingDetailRows }] = await Promise.all([
+          supabase.from('hoadon').select(`*, danhsachban (ten_ban), nguoidung (ho_ten)`).eq('id', orderId).maybeSingle(),
+          supabase.from('hoadondetail').select('*').eq('idhoadon', orderId)
+        ]);
+        if (existingOrderRow && existingDetailRows && existingDetailRows.length > 0) {
+          const mappedExisting = mapOrderToClient({ ...existingOrderRow, hoadondetail: existingDetailRows });
+          return mappedExisting;
+        }
+        if (existingOrderRow) {
+          order = existingOrderRow;
+          orderErr = null;
+        }
+      }
 
       if (orderErr) {
         console.warn('Thử lại lưu hóa đơn với tài khoản admin:', orderErr);
@@ -2126,7 +3561,8 @@ export const db = {
       const orderItemsToInsert = items.map((item, idx) => {
         const dbProd = dbProducts.find(p => p.id === item.product_id);
         const costPrice = dbProd ? Number(dbProd.gia_von || 0) : 0;
-        let itemNote = item.notes || '';
+        const rawNote = item.notes || item.ghi_chu || '';
+        let itemNote = buildItemNoteWithCup(rawNote, resolveItemCupChoice(item.product_id, item.name, rawNote, item.cup_id, recipes));
         if (idx === 0 && notes && !itemNote.includes('[Ghi chú đơn: ')) {
           itemNote = itemNote ? `${itemNote} [Ghi chú đơn: ${notes}]` : `[Ghi chú đơn: ${notes}]`;
         }
@@ -2141,12 +3577,13 @@ export const db = {
           so_luong: item.quantity,
           thanh_tien: item.subtotal,
           ghi_chu: itemNote,
-          gia_von: costPrice
+          gia_von: costPrice,
+          ...promoDetailFields(item)
         };
       });
 
       const detailPromises: any[] = [
-        supabase.from('hoadondetail').insert(orderItemsToInsert)
+        insertOrderDetails(orderItemsToInsert)
       ];
       if (!isTakeaway) {
         detailPromises.push(
@@ -2154,11 +3591,42 @@ export const db = {
         );
       }
 
-      await Promise.all(detailPromises);
+      const [detailInsertResult] = await Promise.all(detailPromises);
+      if (detailInsertResult?.error) {
+        // Không lưu được món -> gỡ hóa đơn rỗng vừa tạo để không phát sinh đơn 0đ / mất món
+        console.error('Lỗi lưu chi tiết món của hóa đơn:', detailInsertResult.error);
+        await supabase.from('hoadon').delete().eq('id', orderId);
+        if (!isTakeaway) {
+          await this.releaseTableIfFree(table_id);
+        }
+        throw new Error(detailInsertResult.error.message || 'Không thể lưu chi tiết món của đơn hàng.');
+      }
+      cachedTables = null;
+      lastTablesFetchTime = 0;
       broadcastRealtimeEvent('order_update');
       broadcastRealtimeEvent('table_update');
       broadcastRealtimeEvent('report_update');
-      return mapOrderToClient(order);
+
+      const mappedOrder = mapOrderToClient(order);
+      if (mappedOrder) {
+        mappedOrder.order_items = orderItemsToInsert.map(oi => ({
+          id: oi.id,
+          order_id: oi.idhoadon,
+          product_id: oi.idsp,
+          name: oi.ten_san_pham,
+          ten_san_pham: oi.ten_san_pham,
+          quantity: oi.so_luong,
+          so_luong: oi.so_luong,
+          unit_price: oi.don_gia,
+          price: oi.don_gia,
+          don_gia: oi.don_gia,
+          subtotal: oi.thanh_tien,
+          thanh_tien: oi.thanh_tien,
+          notes: oi.ghi_chu,
+          ghi_chu: oi.ghi_chu
+        }));
+      }
+      return mappedOrder;
     }
 
     // Mock DB Fallback
@@ -2220,7 +3688,7 @@ export const db = {
       }
     }
 
-    const orderId = generateShortId('ord_');
+    const orderId = customId || generateShortId('ord_');
     const newOrder = {
       id: orderId,
       table_id,
@@ -2283,46 +3751,60 @@ export const db = {
       const order = orderResult.data;
       const items = itemsResult.data;
 
+      if (orderResult.error || !order) {
+        throw new Error(orderResult.error?.message || 'Không tìm thấy hóa đơn cần thanh toán.');
+      }
+      if (itemsResult.error) throw itemsResult.error;
+
       // Bảo vệ chống thanh toán trùng lặp (Idempotency Guard)
-      if (order?.trang_thai_thanh_toan === 'Đã thanh toán') {
+      if (order.trang_thai_thanh_toan === 'Đã thanh toán') {
         console.warn(`Hóa đơn ${orderId} đã được thanh toán trước đó, bỏ qua trừ kho lặp.`);
         return mapOrderToClient(order);
       }
 
-      // 2. Tối ưu siêu tốc: Chạy song song cập nhật hóa đơn, trả bàn và khấu trừ kho cùng một lúc
-      cachedTables = null;
-      const stockDeductionPromise = (items && items.length > 0)
-        ? this.deductStockFromOrder(items.map(item => ({ 
-            product_id: item.idsp, 
-            quantity: item.so_luong,
-            notes: item.ghi_chu || ''
-          })))
-            .catch(err => console.error('Lỗi khấu trừ kho khi thanh toán:', err))
-        : Promise.resolve();
+      // 2. Chốt thanh toán có điều kiện (chỉ khi đơn còn 'Chưa thanh toán'):
+      // 2 máy cùng bấm thanh toán 1 đơn thì chỉ 1 máy thành công -> không bao giờ trừ kho 2 lần.
+      const { data: paidRow, error: payError } = await supabase
+        .from('hoadon')
+        .update({
+          trang_thai_thanh_toan: 'Đã thanh toán',
+          phuong_thuc_thanh_toan: paymentMethod,
+          ngay_thanh_toan: paidAt
+        })
+        .eq('id', orderId)
+        .eq('trang_thai_thanh_toan', 'Chưa thanh toán')
+        .select()
+        .maybeSingle();
 
-      const updatePromises: any[] = [
-        supabase
-          .from('hoadon')
-          .update({
-            trang_thai_thanh_toan: 'Đã thanh toán',
-            phuong_thuc_thanh_toan: paymentMethod,
-            ngay_thanh_toan: paidAt
-          })
-          .eq('id', orderId)
-          .select()
-          .single(),
-        order?.id_ban
-          ? supabase.from('danhsachban').update({ trang_thai: 'Trống' }).eq('id', order.id_ban)
-          : Promise.resolve(),
-        stockDeductionPromise
-      ];
-      const [payResult] = await Promise.all(updatePromises);
-      if (!payResult.error && payResult.data) {
-        broadcastRealtimeEvent('order_update');
-        broadcastRealtimeEvent('table_update');
-        broadcastRealtimeEvent('report_update');
-        return mapOrderToClient(payResult.data);
+      if (payError) {
+        console.error('Lỗi cập nhật trạng thái thanh toán:', payError);
+        throw payError;
       }
+      if (!paidRow) {
+        const { data: latest } = await supabase.from('hoadon').select('*').eq('id', orderId).maybeSingle();
+        if (latest?.trang_thai_thanh_toan === 'Đã thanh toán') {
+          return mapOrderToClient(latest);
+        }
+        throw new Error('Hóa đơn không còn ở trạng thái chờ thanh toán (có thể đã bị hủy).');
+      }
+
+      // 3. Đã chốt tiền thành công -> trả bàn (nếu bàn không còn đơn nào khác) & khấu trừ kho song song
+      cachedTables = null;
+      await Promise.all([
+        order.id_ban ? this.releaseTableIfFree(order.id_ban).catch(err => console.error('Lỗi trả bàn:', err)) : Promise.resolve(),
+        (items && items.length > 0)
+          ? this.deductStockFromOrder(items.map(item => ({
+              product_id: item.idsp,
+              quantity: item.so_luong,
+              notes: item.ghi_chu || ''
+            }))).catch(err => console.error('Lỗi khấu trừ kho khi thanh toán:', err))
+          : Promise.resolve()
+      ]);
+
+      broadcastRealtimeEvent('order_update');
+      broadcastRealtimeEvent('table_update');
+      broadcastRealtimeEvent('report_update');
+      return mapOrderToClient(paidRow);
     }
 
     const orders = mockDb.getOrders();
@@ -2355,19 +3837,38 @@ export const db = {
     return null;
   },
 
+  // Trả bàn về 'Trống' CHỈ KHI bàn không còn hóa đơn nào chưa thanh toán
+  // (ví dụ tách bill: thanh toán phần tách xong, phần còn lại vẫn đang phục vụ thì bàn phải giữ 'Đang phục vụ')
+  async releaseTableIfFree(tableId: string) {
+    if (!tableId || !isSupabaseConfigured || !supabase) return;
+    const { count, error } = await supabase
+      .from('hoadon')
+      .select('id', { count: 'exact', head: true })
+      .eq('id_ban', tableId)
+      .eq('trang_thai_thanh_toan', 'Chưa thanh toán');
+    if (error) throw error;
+    if (!count) {
+      await supabase.from('danhsachban').update({ trang_thai: 'Trống' }).eq('id', tableId);
+    }
+    cachedTables = null;
+    lastTablesFetchTime = 0;
+  },
+
   async cancelOrder(orderId: string) {
     if (isSupabaseConfigured && supabase) {
       const { data: order } = await supabase.from('hoadon').select('id_ban').eq('id', orderId).single();
-      
+
       // 1. Delete details
       await supabase.from('hoadondetail').delete().eq('idhoadon', orderId);
-      
+
       // 2. Delete main order
       const { error } = await supabase.from('hoadon').delete().eq('id', orderId);
-      
+
       if (!error && order?.id_ban) {
-        // 3. Reset table status
-        await supabase.from('danhsachban').update({ trang_thai: 'Trống' }).eq('id', order.id_ban);
+        // 3. Reset table status (chỉ khi bàn không còn đơn chưa thanh toán nào khác)
+        await this.releaseTableIfFree(order.id_ban).catch(err => console.error('Lỗi trả bàn:', err));
+        cachedTables = null;
+        lastTablesFetchTime = 0;
         broadcastRealtimeEvent('order_update');
         broadcastRealtimeEvent('table_update');
         broadcastRealtimeEvent('report_update');
@@ -2446,17 +3947,18 @@ export const db = {
           return await this.cancelOrder(orderId);
         }
 
-        // Lấy chi tiết món để hoàn kho ngay lập tức
+        // Lấy chi tiết món để hoàn kho ngay lập tức (kèm ghi chú để hoàn đúng loại ly đã dùng)
         const { data: dbItems } = await supabase
           .from('hoadondetail')
-          .select('idsp, so_luong, ghi_chu')
+          .select('idsp, so_luong, ghi_chu, ten_san_pham')
           .eq('idhoadon', orderId);
 
         if (dbItems && dbItems.length > 0) {
           items = dbItems.map(item => ({
             product_id: item.idsp,
             quantity: item.so_luong,
-            notes: item.ghi_chu || ''
+            notes: item.ghi_chu || '',
+            name: item.ten_san_pham || ''
           }));
         }
 
@@ -2511,14 +4013,13 @@ export const db = {
         mockDb.setOrders(orders);
       }
 
-      // Hoàn trả nguyên liệu kho ngay lập tức để nhân viên kiểm kho khớp 100%
-      // Đặt status: 'Đã duyệt' để không rơi vào tab "Duyệt Kho & Kiểm Kho" lẻ tẻ
+      // Ghi nhận hoàn trả nguyên liệu kho với trạng thái 'Chờ duyệt' cho Admin xác nhận
       if (items.length > 0) {
         await this.restoreStockFromOrder(items, {
           orderId,
           staffId,
-          status: 'Đã duyệt',
-          reason: `[Hoàn kho đơn hủy #${orderId}] ${cleanReason}`
+          status: 'Chờ duyệt',
+          reason: `[Hoàn kho do hủy đơn #${orderId}] ${cleanReason}`
         });
       }
 
@@ -2563,7 +4064,7 @@ export const db = {
           await supabase
             .from('lichsukho')
             .update({ trang_thai: 'Đã duyệt' })
-            .ilike('ghi_chu', `%hủy đơn #${orderId}%`)
+            .ilike('ghi_chu', `%${orderId}%`)
             .eq('trang_thai', 'Chờ duyệt');
 
         } else {
@@ -2578,35 +4079,49 @@ export const db = {
             })
             .eq('id', orderId);
 
+          // Cập nhật các log hoàn kho chờ duyệt sang 'Từ chối'
+          await supabase
+            .from('lichsukho')
+            .update({ trang_thai: 'Từ chối' })
+            .ilike('ghi_chu', `%${orderId}%`)
+            .eq('trang_thai', 'Chờ duyệt');
+
           // 2. Thu hồi kho: Trừ ngược lại số lượng nguyên liệu đã hoàn
           const { data: dbItems } = await supabase
             .from('hoadondetail')
-            .select('idsp, so_luong, ghi_chu')
+            .select('idsp, so_luong, ghi_chu, ten_san_pham')
             .eq('idhoadon', orderId);
 
           if (dbItems && dbItems.length > 0) {
-            const recipes = await this.getRecipes();
-            const ingredients = await this.getIngredients();
+            const [recipes, ingredients] = await Promise.all([this.getRecipes(), this.getIngredients()]);
             const ingDeductions: { [id: string]: number } = {};
-            const CUP_INGREDIENTS = ['ing_lyden', 'ing_lytrang', 'ing_lyhoavan', 'ing_lytratac'];
 
-            for (const item of dbItems) {
-              let customCupId = (item as any).cup_id;
-              const notesStr = item.ghi_chu || '';
-              if (!customCupId && notesStr) {
-                const m = notesStr.match(/\[Ly:\s*(ing_ly[a-z]+)\]/);
-                if (m) customCupId = m[1];
-              }
+            // Thu hồi đúng y như lúc bán (cùng quy tắc trừ ly theo công thức)
+            const changes = buildIngredientChanges(dbItems.map(item => ({
+              product_id: item.idsp,
+              quantity: Number(item.so_luong || 0),
+              notes: item.ghi_chu || '',
+              name: item.ten_san_pham || ''
+            })), recipes);
+            for (const ingId in changes) {
+              ingDeductions[ingId] = changes[ingId].deductQty;
+            }
 
-              const itemRecipes = recipes.filter(r => r.product_id === item.idsp);
-              for (const rec of itemRecipes) {
-                let targetIngId = rec.ingredient_id;
-                if (CUP_INGREDIENTS.includes(targetIngId) && customCupId && CUP_INGREDIENTS.includes(customCupId)) {
-                  targetIngId = customCupId;
-                }
-                const qty = Number(rec.quantity_needed || 0) * Number(item.so_luong || 0);
-                ingDeductions[targetIngId] = (ingDeductions[targetIngId] || 0) + qty;
-              }
+            // ƯU TIÊN: trừ kho nguyên tử trên server (nếu đã chạy file SQL nâng cấp v2)
+            const revokePayload = Object.entries(ingDeductions)
+              .filter(([, qty]) => qty > 0)
+              .map(([id, qty]) => ({ id_nguyen_lieu: id, so_luong: -qty }));
+            const revokeRpc = revokePayload.length > 0
+              ? await callStockRpc('ava_dieu_chinh_kho', {
+                  p_changes: revokePayload,
+                  p_loai: 'Khác',
+                  p_ghi_chu: `[Từ chối hủy đơn #${orderId}] Thu hồi kho về trạng thái đã bán`,
+                  p_nhan_vien: adminId,
+                  p_trang_thai: 'Đã duyệt'
+                })
+              : 'ok';
+            if (revokeRpc === 'ok') {
+              for (const k of Object.keys(ingDeductions)) delete ingDeductions[k];
             }
 
             const revokeLogs: any[] = [];
@@ -2651,7 +4166,7 @@ export const db = {
 
           const logs = mockDb.getInventoryLogs();
           logs.forEach(l => {
-            if (l.note?.includes(`hủy đơn #${orderId}`) && l.status === 'Chờ duyệt') {
+            if (l.note?.includes(orderId) && l.status === 'Chờ duyệt') {
               l.status = 'Đã duyệt';
             }
           });
@@ -2661,10 +4176,16 @@ export const db = {
           targetOrder.payment_status = 'Đã thanh toán';
           targetOrder.notes = [targetOrder.notes, `[Admin từ chối hủy - Khôi phục đơn]`].filter(Boolean).join(' | ');
 
+          const logs = mockDb.getInventoryLogs();
+          logs.forEach(l => {
+            if (l.note?.includes(orderId) && l.status === 'Chờ duyệt') {
+              l.status = 'Từ chối';
+            }
+          });
+
           const mockItems = mockDb.getOrderItems().filter(item => item.order_id === orderId);
           const recipes = mockDb.getRecipes();
           const ingredients = mockDb.getIngredients();
-          const logs = mockDb.getInventoryLogs();
 
           mockItems.forEach(item => {
             const itemRecipes = recipes.filter(r => r.product_id === item.product_id);
@@ -2967,7 +4488,8 @@ export const db = {
             so_luong: splitQuantity,
             thanh_tien: splitSubtotal,
             ghi_chu: detail.ghi_chu || '',
-            gia_von: Number(detail.gia_von || 0)
+            gia_von: Number(detail.gia_von || 0),
+            ...promoDetailFields({ ...detail, price })
           });
 
           // Trừ số lượng ở hóa đơn cũ
@@ -2990,7 +4512,7 @@ export const db = {
 
       // Thêm các chi tiết vào hóa đơn mới
       if (orderItemsToInsert.length > 0) {
-        await supabase.from('hoadondetail').insert(orderItemsToInsert);
+        await insertOrderDetails(orderItemsToInsert);
       }
 
       // Cập nhật tổng tiền hóa đơn mới
@@ -3181,12 +4703,14 @@ export const db = {
         ghi_chu_ra: null,
         trang_thai: 'Đang trong ca'
       }]).select();
+      broadcastRealtimeEvent('attendance_update');
       if (!error && data) return mapTimeLogToClient(data[0]);
     }
 
     const logs = mockDb.getTimeLogs();
     logs.push(newLog);
     mockDb.setTimeLogs(logs);
+    broadcastRealtimeEvent('attendance_update');
     return newLog;
   },
 
@@ -3213,6 +4737,7 @@ export const db = {
         })
         .eq('id', logId)
         .select();
+      broadcastRealtimeEvent('attendance_update');
       if (!error && data) return mapTimeLogToClient(data[0]);
     }
 
@@ -3227,6 +4752,7 @@ export const db = {
       logs[idx].ghi_chu_ra = checkOutData.ghi_chu_ra || '';
       logs[idx].status = 'Chờ duyệt';
       mockDb.setTimeLogs(logs);
+      broadcastRealtimeEvent('attendance_update');
       return logs[idx];
     }
     return null;
@@ -3235,6 +4761,7 @@ export const db = {
   async approveTimeLog(id: string, status: 'Đã duyệt' | 'Từ chối') {
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.from('chamcong').update({ trang_thai: status }).eq('id', id).select();
+      broadcastRealtimeEvent('attendance_update');
       if (!error && data) return mapTimeLogToClient(data[0]);
     }
     const logs = mockDb.getTimeLogs();
@@ -3242,6 +4769,7 @@ export const db = {
     if (idx !== -1) {
       logs[idx].status = status;
       mockDb.setTimeLogs(logs);
+      broadcastRealtimeEvent('attendance_update');
       return logs[idx];
     }
     return null;
@@ -3264,6 +4792,7 @@ export const db = {
         })
         .eq('id', logId)
         .select();
+      broadcastRealtimeEvent('attendance_update');
       if (!error && data) return mapTimeLogToClient(data[0]);
     }
 
@@ -3457,23 +4986,29 @@ export const db = {
 
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.from('nghiphep').insert([{
+        id: newReq.id,
         id_nhan_vien: req.user_id,
         ngay_bat_dau: req.start_date,
         ngay_ket_thuc: req.end_date,
-        ly_do: req.reason
+        ly_do: req.reason,
+        ngay_nop: newReq.submitted_at,
+        trang_thai: 'Chờ duyệt'
       }]).select();
+      broadcastRealtimeEvent('attendance_update');
       if (!error && data) return mapLeaveRequestToClient(data[0]);
     }
 
     const requests = mockDb.getLeaveRequests();
     requests.push(newReq);
     mockDb.setLeaveRequests(requests);
+    broadcastRealtimeEvent('attendance_update');
     return newReq;
   },
 
   async approveLeaveRequest(id: string, status: 'Đã duyệt' | 'Từ chối') {
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.from('nghiphep').update({ trang_thai: status }).eq('id', id).select();
+      broadcastRealtimeEvent('attendance_update');
       if (!error && data) return mapLeaveRequestToClient(data[0]);
     }
     const requests = mockDb.getLeaveRequests();
@@ -3481,6 +5016,7 @@ export const db = {
     if (idx !== -1) {
       requests[idx].status = status;
       mockDb.setLeaveRequests(requests);
+      broadcastRealtimeEvent('attendance_update');
       return requests[idx];
     }
     return null;
@@ -3694,7 +5230,7 @@ export const db = {
   },
 
   async getRecipes() {
-    if (cachedRecipes) return cachedRecipes;
+    if (cachedRecipes && Date.now() - lastRecipesFetchTime < RECIPES_CACHE_TTL_MS) return cachedRecipes;
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.from('congthuc').select('*');
       if (!error && data) {
@@ -3705,9 +5241,12 @@ export const db = {
           quantity_needed: Number(rec.so_luong_can),
           unit: rec.don_vi_tinh
         }));
+        lastRecipesFetchTime = Date.now();
         mockDb.setRecipes(cachedRecipes);
         return cachedRecipes;
       }
+      // Mất mạng: tiếp tục dùng công thức đã tải gần nhất thay vì công thức mẫu
+      if (cachedRecipes) return cachedRecipes;
     }
     return mockDb.getRecipes();
   },
@@ -3746,21 +5285,28 @@ export const db = {
     return mockDb.getInventoryLogs().filter(l => l.status === 'Chờ duyệt');
   },
 
-  async getInventoryLogs() {
-    this.consolidateDuplicateSalesLogs().catch(err => console.error(err));
+  // sinceIso: chỉ tải nhật ký kho từ mốc thời gian này (tiết kiệm băng thông, ví dụ Báo cáo ca chỉ cần hôm nay)
+  async getInventoryLogs(sinceIso?: string) {
+    // Gộp log bán hàng trùng lặp: tối đa 10 phút / lần (trước đây chạy mỗi lần tải trang -> tốn băng thông)
+    if (Date.now() - lastSalesLogConsolidateTime > 10 * 60 * 1000) {
+      lastSalesLogConsolidateTime = Date.now();
+      this.consolidateDuplicateSalesLogs().catch(err => console.error(err));
+    }
     if (isSupabaseConfigured && supabase) {
       let allLogs: any[] = [];
       let from = 0;
       const step = 1000;
       while (true) {
-        const { data, error } = await supabase
+        const query = supabase
           .from('lichsukho')
           .select(`
             *,
             nguyenlieu (ten_nguyen_lieu, don_vi_tinh),
             nguoidung (ho_ten)
-          `)
+          `);
+        const { data, error } = await (sinceIso ? query.gte('thoi_gian_tao', sinceIso) : query)
           .order('thoi_gian_tao', { ascending: false })
+          .order('id', { ascending: true })
           .range(from, from + step - 1);
 
         if (error || !data || data.length === 0) break;
@@ -3769,7 +5315,8 @@ export const db = {
         from += step;
       }
 
-      if (allLogs.length > 0) {
+      // Đang tải theo mốc ngày mà không có dòng nào -> trả về rỗng (không lấy dữ liệu tạm cũ trên máy)
+      if (allLogs.length > 0 || sinceIso) {
         return allLogs.map(log => ({
           id: log.id,
           ingredient_id: log.id_nguyen_lieu,
@@ -3802,7 +5349,7 @@ export const db = {
     }).sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
   },
 
-  // Nhập thêm nguyên liệu (Restock) - Cộng kho ngay lập tức & Trừ nguyên liệu thô nếu là món tự pha chế
+  // Nhập thêm nguyên liệu (Restock) - Cộng kho ngay lập tức để nhân viên pha chế & Ghi nhận 'Chờ duyệt' cho Admin
   async restockIngredient(payload: {
     ingredient_id?: string;
     custom_ingredient_name?: string;
@@ -3828,7 +5375,7 @@ export const db = {
 
     const ingredients = await this.getIngredients();
 
-    // 1. Nếu là món có trong danh mục kho -> Cộng tồn kho ngay lập tức
+    // 1. CỘNG TỒN KHO NGAY LẬP TỨC để nhân viên sử dụng/bán hàng ngay
     if (!isCustom && payload.ingredient_id) {
       const ing = ingredients.find(i => i.id === payload.ingredient_id);
       const donGiaNhap = payload.change_amount > 0 ? (payload.cost / payload.change_amount) : 0;
@@ -3850,7 +5397,6 @@ export const db = {
       }
 
       if (isSupabaseConfigured && supabase) {
-        // CẬP NHẬT TỒN KHO THỰC TẾ TRÊN SUPABASE NGAY LẬP TỨC
         await supabase
           .from('nguyenlieu')
           .update({
@@ -3884,15 +5430,17 @@ export const db = {
         });
       } else {
         mockDb.setIngredients(ingredients);
-        // Tự động tính toán lại giá vốn của các sản phẩm sử dụng nguyên liệu này (offline fallback)
-        try {
-          await this.recalculateProductsCostPriceByIngredient(payload.ingredient_id);
-        } catch (err) {
-          console.error('Error recalculating cost price:', err);
-        }
+      }
+
+      // Tự động tính toán lại giá vốn của các sản phẩm sử dụng nguyên liệu này
+      try {
+        await this.recalculateProductsCostPriceByIngredient(payload.ingredient_id);
+      } catch (err) {
+        console.error('Error recalculating cost price:', err);
       }
     }
 
+    // 2. GHI LỊCH SỬ KHO VỚI TRẠNG THÁI "Chờ duyệt"
     if (isSupabaseConfigured && supabase) {
       await supabase.from('lichsukho').insert([{
         id: logId,
@@ -4024,7 +5572,7 @@ export const db = {
   },
 
   // Kiểm kho Cuối ngày / Cuối tuần (Stocktake)
-  // Cập nhật tồn kho NGAY LẬP TỨC, nhưng ghi nhận trạng thái "Chờ duyệt" để Admin xác nhận.
+  // Cập nhật tồn kho NGAY LẬP TỨC để nhân viên đối soát, nhưng ghi nhận trạng thái "Chờ duyệt" để Admin xác nhận.
   // Nếu Admin từ chối → hoàn lại tồn kho về lúc ban đầu.
   async submitStocktake(payload: {
     ingredient_id: string;
@@ -4061,7 +5609,7 @@ export const db = {
         trang_thai: 'Chờ duyệt'
       }]);
 
-      // 2. Cập nhật trực tiếp số lượng tồn kho thực tế trong nguyenlieu (cập nhật liền)
+      // 2. Cập nhật trực tiếp số lượng tồn kho thực tế trong nguyenlieu ngay lập tức
       await supabase.from('nguyenlieu')
         .update({ so_luong_ton: payload.actual_stock })
         .eq('id', payload.ingredient_id);
@@ -4084,41 +5632,128 @@ export const db = {
   },
 
   // Admin Phê duyệt / Từ chối đơn Nhập kho & Kiểm kho
-  // Logic: Cả Nhập kho lẫn Kiểm kho đều cập nhật tồn kho NGAY khi submit.
-  // → Duyệt = giữ nguyên (chỉ đổi trạng thái).
-  // → Từ chối = hoàn lại tồn kho về trạng thái trước khi submit.
+  // Quy trình chuẩn theo yêu cầu:
+  // - Khi gửi: Đã cộng kho / điều chỉnh kho ngay lập tức để nhân viên pha chế & kiểm kê khớp 100%.
+  // - Admin Phê duyệt ('Đã duyệt'): Đã vào kho rồi nên GIỮ NGUYÊN, chỉ đổi trạng thái thành 'Đã duyệt'.
+  // - Admin Từ chối ('Từ chối'): HOÀN LẠI TỒN KHO & GIÁ VỐN VỀ TRƯỚC ĐÓ ("bỏ ra như chưa có gì").
   async approveInventoryLog(id: string, status: 'Đã duyệt' | 'Từ chối') {
-    const logs = await this.getInventoryLogs();
-    const targetLog = logs.find(l => l.id === id);
-    if (!targetLog) return null;
+    let resultLog: any = null;
 
-    targetLog.status = status;
+    if (isSupabaseConfigured && supabase) {
+      const { data: logRow, error: logErr } = await supabase
+        .from('lichsukho')
+        .select('*')
+        .eq('id', id)
+        .single();
 
-    // Khi TỪ CHỐI: Hoàn lại tồn kho vì tồn kho đã được cập nhật ngay khi submit
-    if (status === 'Từ chối' && targetLog.ingredient_id) {
-      const ingredients = await this.getIngredients();
-      const ing = ingredients.find(i => i.id === targetLog.ingredient_id);
-      if (ing) {
-        // Trừ lại change_amount (Nhập kho: change > 0 → trừ bớt; Kiểm kho dư: change > 0 → trừ bớt; Kiểm kho thiếu: change < 0 → cộng lại)
-        ing.stock_quantity = Math.max(0, Number(ing.stock_quantity) - targetLog.change_amount);
-        if (isSupabaseConfigured && supabase) {
-          await supabase.from('nguyenlieu').update({ so_luong_ton: ing.stock_quantity }).eq('id', targetLog.ingredient_id);
-        } else {
+      if (logErr || !logRow) return null;
+      if (logRow.trang_thai === status) return logRow;
+
+      const ingId = logRow.id_nguyen_lieu;
+      const changeAmount = Number(logRow.so_luong_thay_doi || 0);
+      const cost = Number(logRow.chi_phi || 0);
+      const logType = logRow.loai_giao_dich;
+
+      // 1. KHI TỪ CHỐI: Thu hồi kho & hoàn tác giá vốn
+      if (status === 'Từ chối' && ingId) {
+        const { data: ing } = await supabase
+          .from('nguyenlieu')
+          .select('*')
+          .eq('id', ingId)
+          .single();
+
+        if (ing) {
+          const v_ton_hien_tai = Number(ing.so_luong_ton || 0);
+          const v_gia_von_hien_tai = Number(ing.gia_von_trung_binh || ing.don_gia_nhap || 0);
+          const newQty = Math.max(0, v_ton_hien_tai - changeAmount);
+
+          if (logType === 'Nhập kho') {
+            // Hoàn lại giá vốn trung bình trước khi nhập đơn này
+            let revertedGiaVon = v_gia_von_hien_tai;
+            if (newQty > 0 && cost > 0) {
+              revertedGiaVon = Math.max(0, ((v_ton_hien_tai * v_gia_von_hien_tai) - cost) / newQty);
+            }
+
+            await supabase
+              .from('nguyenlieu')
+              .update({
+                so_luong_ton: newQty,
+                gia_von_trung_binh: Math.round(revertedGiaVon * 100) / 100
+              })
+              .eq('id', ingId);
+
+            // Xóa chi tiết phiếu nhập và phiếu nhập tương ứng (nếu có)
+            const { data: ctRows } = await supabase
+              .from('chitietnhapkho')
+              .select('id, id_phieu_nhap')
+              .eq('id_nguyen_lieu', ingId)
+              .eq('so_luong', changeAmount)
+              .order('id', { ascending: false })
+              .limit(1);
+
+            if (ctRows && ctRows.length > 0) {
+              const ct = ctRows[0];
+              await supabase.from('chitietnhapkho').delete().eq('id', ct.id);
+              if (ct.id_phieu_nhap) {
+                await supabase.from('phieunhapkho').delete().eq('id', ct.id_phieu_nhap);
+              }
+            }
+
+            try {
+              await this.recalculateProductsCostPriceByIngredient(ingId);
+            } catch (err) {
+              console.error('Lỗi tính lại giá vốn khi rollback nhập kho:', err);
+            }
+          } else {
+            // Hao hụt/Cân lại hoặc các loại điều chỉnh kho khác: Trừ lại changeAmount
+            await supabase
+              .from('nguyenlieu')
+              .update({ so_luong_ton: newQty })
+              .eq('id', ingId);
+          }
+        }
+      }
+      // 2. KHI DUYỆT: Tồn kho đã vào từ trước nên GIỮ NGUYÊN!
+
+      await supabase.from('lichsukho').update({ trang_thai: status }).eq('id', id);
+      resultLog = { ...logRow, trang_thai: status };
+    } else {
+      const logs = mockDb.getInventoryLogs();
+      const targetLog = logs.find(l => l.id === id);
+      if (!targetLog) return null;
+      if (targetLog.status === status) return targetLog;
+
+      targetLog.status = status;
+
+      // KHI TỪ CHỐI MOCK DB: Hoàn lại tồn kho
+      if (status === 'Từ chối' && targetLog.ingredient_id) {
+        const ingredients = mockDb.getIngredients();
+        const ing = ingredients.find(i => i.id === targetLog.ingredient_id);
+        if (ing) {
+          const v_ton = Number(ing.stock_quantity || 0);
+          const newQty = Math.max(0, v_ton - targetLog.change_amount);
+          ing.stock_quantity = newQty;
+
+          if (targetLog.type === 'Nhập kho' && targetLog.cost > 0 && newQty > 0) {
+            const v_gia_von = Number((ing as any).gia_von_trung_binh || (ing as any).don_gia_nhap || 0);
+            (ing as any).gia_von_trung_binh = Math.max(0, ((v_ton * v_gia_von) - targetLog.cost) / newQty);
+            try {
+              await this.recalculateProductsCostPriceByIngredient(targetLog.ingredient_id);
+            } catch (err) {
+              console.error('Lỗi tính lại giá vốn mock:', err);
+            }
+          }
           mockDb.setIngredients(ingredients);
         }
       }
-    }
-    // Khi DUYỆT: Không cần làm gì với tồn kho vì đã cập nhật ngay khi submit rồi
 
-    if (isSupabaseConfigured && supabase) {
-      await supabase.from('lichsukho').update({ trang_thai: status }).eq('id', id);
-    } else {
       mockDb.setInventoryLogs(logs);
+      resultLog = targetLog;
     }
 
     broadcastRealtimeEvent('inventory_update');
     broadcastRealtimeEvent('report_update');
-    return targetLog;
+    return resultLog;
   },
 
   // --- BATCH APPROVE (Duyệt hàng loạt) ---
@@ -4130,6 +5765,7 @@ export const db = {
       ids.forEach(id => { const l = logs.find(x => x.id === id); if (l) l.status = status; });
       mockDb.setTimeLogs(logs);
     }
+    broadcastRealtimeEvent('attendance_update');
   },
 
   async approveAllLeaveRequests(ids: string[], status: 'Đã duyệt' | 'Từ chối') {
@@ -4140,15 +5776,12 @@ export const db = {
       ids.forEach(id => { const r = requests.find(x => x.id === id); if (r) r.status = status; });
       mockDb.setLeaveRequests(requests);
     }
+    broadcastRealtimeEvent('attendance_update');
   },
 
   async approveAllInventoryLogs(ids: string[], status: 'Đã duyệt' | 'Từ chối') {
-    if (isSupabaseConfigured && supabase) {
-      await supabase.from('lichsukho').update({ trang_thai: status }).in('id', ids);
-    } else {
-      const logs = mockDb.getInventoryLogs();
-      ids.forEach(id => { const l = logs.find(x => x.id === id); if (l) l.status = status; });
-      mockDb.setInventoryLogs(logs);
+    for (const id of ids) {
+      await this.approveInventoryLog(id, status);
     }
     broadcastRealtimeEvent('inventory_update');
     broadcastRealtimeEvent('report_update');
@@ -4215,44 +5848,74 @@ export const db = {
       reason?: string;
     }
   ) {
+    // Xếp hàng chung với trừ kho để không ghi đè số tồn lẫn nhau
+    const run = stockMutationQueue.then(() => this.restoreStockFromOrderNow(items, options));
+    stockMutationQueue = run.catch(() => undefined);
+    return run;
+  },
+
+  // Đọc số tồn MỚI NHẤT trực tiếp từ server trước khi cộng/trừ kho.
+  // Nếu server lỗi thì báo lỗi luôn, tuyệt đối không dùng số tồn cũ trong bộ nhớ máy để ghi đè lên số thật.
+  async getIngredientsForStockMutation(): Promise<any[]> {
+    if (isSupabaseConfigured && supabase) {
+      const { data, error } = await supabase.from('nguyenlieu').select('id, so_luong_ton');
+      if (error) throw error;
+      return (data || []).map(ing => ({
+        id: ing.id,
+        stock_quantity: Number(ing.so_luong_ton)
+      }));
+    }
+    return this.getIngredients();
+  },
+
+  async restoreStockFromOrderNow(
+    items: Array<{ product_id: string; quantity: number }>,
+    options?: {
+      orderId?: string;
+      staffId?: string;
+      status?: 'Chờ duyệt' | 'Đã duyệt';
+      reason?: string;
+    }
+  ) {
     try {
-      const recipes = await this.getRecipes();
-      const ingredients = await this.getIngredients();
+      // ƯU TIÊN: cộng kho nguyên tử trên server (nếu đã chạy file SQL nâng cấp v2)
+      if (isSupabaseConfigured && supabase) {
+        const rpcRecipes = await this.getRecipes();
+        const rpcChanges = buildIngredientChanges(items, rpcRecipes);
+        const payload = Object.entries(rpcChanges).map(([id, c]) => ({
+          id_nguyen_lieu: id,
+          so_luong: c.deductQty,
+          ghi_chu: options?.reason || (options?.orderId
+            ? `Hoàn kho do hủy đơn #${options.orderId} (Mã SP: ${c.productIds.join(', ')})`
+            : `Hoàn kho do hủy đơn hàng (Mã SP: ${c.productIds.join(', ')})`)
+        }));
+        if (payload.length === 0) return;
+        const rpcResult = await callStockRpc('ava_dieu_chinh_kho', {
+          p_changes: payload,
+          p_loai: 'Khác',
+          p_ghi_chu: null,
+          p_nhan_vien: options?.staffId || null,
+          p_trang_thai: options?.status || 'Chờ duyệt'
+        });
+        if (rpcResult === 'ok') {
+          broadcastRealtimeEvent('inventory_update');
+          return;
+        }
+      }
+
+      const [recipes, ingredients] = await Promise.all([this.getRecipes(), this.getIngredientsForStockMutation()]);
       let updated = false;
 
-      // Group ingredient changes
+      // Hoàn kho đúng y như lúc trừ kho (đúng loại ly đã dùng, món không có ly thì không hoàn ly)
       const ingChanges: { [id: string]: { restoreQty: number; productIds: string[] } } = {};
-      const CUP_INGREDIENTS = ['ing_lyden', 'ing_lytrang', 'ing_lyhoavan', 'ing_lytratac'];
-
-      for (const item of items) {
-        let customCupId = (item as any).cup_id || (item as any).selected_cup_id;
-        const notesStr = (item as any).notes || (item as any).ghi_chu || '';
-        if (!customCupId && notesStr) {
-          const m = notesStr.match(/\[Ly:\s*(ing_ly[a-z]+)\]/);
-          if (m) customCupId = m[1];
-        }
-
-        const itemRecipes = recipes.filter(r => r.product_id === item.product_id);
-        for (const rec of itemRecipes) {
-          let targetIngId = rec.ingredient_id;
-          if (CUP_INGREDIENTS.includes(targetIngId) && customCupId && CUP_INGREDIENTS.includes(customCupId)) {
-            targetIngId = customCupId;
-          }
-
-          const restoreQty = rec.quantity_needed * item.quantity;
-          if (!ingChanges[targetIngId]) {
-            ingChanges[targetIngId] = { restoreQty: 0, productIds: [] };
-          }
-          ingChanges[targetIngId].restoreQty += restoreQty;
-          if (!ingChanges[targetIngId].productIds.includes(item.product_id)) {
-            ingChanges[targetIngId].productIds.push(item.product_id);
-          }
-        }
+      const deducted = buildIngredientChanges(items, recipes);
+      for (const ingId in deducted) {
+        ingChanges[ingId] = { restoreQty: deducted[ingId].deductQty, productIds: deducted[ingId].productIds };
       }
 
       const dbUpdates: any[] = [];
       const historyLogsToInsert: any[] = [];
-      const logStatus = options?.status || 'Đã duyệt';
+      const logStatus = options?.status || 'Chờ duyệt';
       const staffId = options?.staffId || 'system';
 
       for (const ingId in ingChanges) {
@@ -4319,15 +5982,36 @@ export const db = {
   },
 
   // Tự động khấu trừ kho khi có đơn bán hàng mới ở POS
+  // Các lần trừ kho được xếp hàng chạy lần lượt: thanh toán 2 đơn liên tiếp sẽ không đọc cùng 1 số tồn cũ rồi ghi đè lẫn nhau.
   async deductStockFromOrder(items: Array<{ product_id: string; quantity: number }>) {
+    const run = stockMutationQueue.then(() => this.deductStockFromOrderNow(items));
+    stockMutationQueue = run.catch(() => undefined);
+    return run;
+  },
+
+  async deductStockFromOrderNow(items: Array<{ product_id: string; quantity: number }>) {
     try {
+      // ƯU TIÊN: trừ kho nguyên tử trên server (nếu đã chạy file SQL nâng cấp v2)
+      if (isSupabaseConfigured && supabase) {
+        const rpcRecipes = await this.getRecipes();
+        const rpcChanges = buildIngredientChanges(items, rpcRecipes);
+        const payload = Object.entries(rpcChanges).map(([id, c]) => ({ id_nguyen_lieu: id, so_luong: c.deductQty }));
+        if (payload.length === 0) return;
+        const rpcNote = `Khấu trừ tổng hợp bán hàng POS ngày ${new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })}`;
+        const rpcResult = await callStockRpc('ava_tru_kho_ban_hang', { p_changes: payload, p_ghi_chu: rpcNote });
+        if (rpcResult === 'ok') {
+          broadcastRealtimeEvent('inventory_update');
+          return;
+        }
+      }
+
       // Song song: lấy công thức, lấy nguyên liệu, và lấy nhật ký kho hôm nay cùng lúc
       const now = new Date();
       const vnDateStr = now.toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
 
       const [recipes, ingredients, historyLogsResult] = await Promise.all([
         this.getRecipes(),
-        this.getIngredients(),
+        this.getIngredientsForStockMutation(),
         isSupabaseConfigured && supabase
           ? supabase
               .from('lichsukho')
@@ -4340,36 +6024,10 @@ export const db = {
 
       let updated = false;
 
-      const CUP_INGREDIENTS = ['ing_lyden', 'ing_lytrang', 'ing_lyhoavan', 'ing_lytratac'];
-      const ingChanges: { [id: string]: { deductQty: number; productIds: string[] } } = {};
-      for (const item of items) {
-        // Kiểm tra xem món có chọn đổi ly riêng không (từ thuộc tính cup_id hoặc ghi chú [Ly: ing_...])
-        let customCupId = (item as any).cup_id || (item as any).selected_cup_id;
-        const notesStr = (item as any).notes || (item as any).ghi_chu || '';
-        if (!customCupId && notesStr) {
-          const m = notesStr.match(/\[Ly:\s*(ing_ly[a-z]+)\]/);
-          if (m) customCupId = m[1];
-        }
-
-        const itemRecipes = recipes.filter(r => r.product_id === item.product_id);
-        for (const rec of itemRecipes) {
-          let targetIngId = rec.ingredient_id;
-
-          // Nếu là nguyên liệu ly và đơn hàng có chỉ định đổi ly riêng (ví dụ cà phê sữa đổi sang ly hoa văn)
-          if (CUP_INGREDIENTS.includes(targetIngId) && customCupId && CUP_INGREDIENTS.includes(customCupId)) {
-            targetIngId = customCupId;
-          }
-
-          const deductQty = rec.quantity_needed * item.quantity;
-          if (!ingChanges[targetIngId]) {
-            ingChanges[targetIngId] = { deductQty: 0, productIds: [] };
-          }
-          ingChanges[targetIngId].deductQty += deductQty;
-          if (!ingChanges[targetIngId].productIds.includes(item.product_id)) {
-            ingChanges[targetIngId].productIds.push(item.product_id);
-          }
-        }
-      }
+      // NGUYÊN TẮC TRỪ LY: chỉ trừ ly khi CÔNG THỨC ĐỊNH LƯỢNG của món có ly (đen / trắng / hoa văn).
+      // Công thức không có ly (Bò húc, Nước suối...) -> không trừ ly nào, kể cả khi ghi chú còn thẻ [Ly: ...] cũ.
+      // Công thức có ly + nhân viên đổi loại ly -> trừ đúng loại ly đã chọn thay cho ly trong công thức.
+      const ingChanges = buildIngredientChanges(items, recipes);
 
       let existingTodayLogs: any[] = [];
       if (historyLogsResult?.data) {
@@ -4464,10 +6122,12 @@ export const db = {
   async consolidateDuplicateSalesLogs() {
     if (!isSupabaseConfigured || !supabase) return;
     try {
+      // Chỉ kiểm tra log 3 ngày gần nhất (log trùng chỉ phát sinh trong ngày) -> không tải toàn bộ lịch sử kho
       const { data: salesLogs, error } = await supabase
         .from('lichsukho')
-        .select('*')
-        .eq('loai_giao_dich', 'Bán hàng');
+        .select('id, id_nguyen_lieu, so_luong_thay_doi, thoi_gian_tao')
+        .eq('loai_giao_dich', 'Bán hàng')
+        .gte('thoi_gian_tao', new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString());
 
       if (error || !salesLogs || salesLogs.length === 0) return;
 
@@ -4936,8 +6596,34 @@ export const db = {
     return () => {
       realtimeListeners['inventory_update'].delete(callback);
     };
-  }
+  },
+
+  subscribeToAttendanceChanges(callback: (payload: any) => void): () => void {
+    if (!isSupabaseConfigured || !supabase) return () => {};
+    getSharedRealtimeChannel();
+    realtimeListeners['attendance_update'].add(callback);
+    return () => {
+      realtimeListeners['attendance_update'].delete(callback);
+    };
+  },
+
+  getDefaultCupId,
+  getCupLabel
 };
+
+// Mọi thao tác thay đổi thực đơn (món, giá, ảnh, công thức, loại món) xong -> báo tất cả máy POS / điện thoại
+// tải lại thực đơn ngay, không phải đợi khởi động lại app mới thấy ảnh / giá mới.
+(['createProduct', 'updateProduct', 'deleteProduct', 'createProductWithRecipe', 'updateProductWithRecipe', 'createCategory', 'deleteCategory'] as const)
+  .forEach(methodName => {
+    const original = (db as any)[methodName] as (...args: any[]) => Promise<any>;
+    (db as any)[methodName] = async function (this: any, ...args: any[]) {
+      const result = await original.apply(this, args);
+      cachedProducts = null;
+      cachedCategories = null;
+      broadcastRealtimeEvent('menu_update', { timestamp: Date.now() });
+      return result;
+    };
+  });
 
 
 

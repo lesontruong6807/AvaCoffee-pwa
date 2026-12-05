@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { db, getCurrentUser } from '@/lib/database';
+import { db, getCurrentUser, resolveItemCupId, createCoalescedRefresher } from '@/lib/database';
+import { getPromoSavings } from '@/lib/promotions';
 import { toast } from '@/lib/toast';
 import { BarChart3, Clock, DollarSign, ShoppingBag, TrendingUp, ShieldCheck, Calendar, ArrowRightLeft, ArrowLeft, X } from 'lucide-react';
 
@@ -26,16 +27,28 @@ export default function DailyReportPage() {
   const loadData = async (isBackground = false) => {
     if (!isBackground) setLoading(true);
     try {
-      const [allOrders, allLogs, allItems, allRecipes] = await Promise.all([
-        db.getOrders(),
-        db.getInventoryLogs(),
-        db.getAllOrderItems(),
+      // Báo cáo ca chỉ cần đơn của hôm nay -> chỉ tải hóa đơn từ hôm qua đến hôm nay (giờ Việt Nam)
+      // thay vì toàn bộ lịch sử bán hàng như trước
+      const todayVN = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
+      const yesterdayVN = new Date(Date.now() - 24 * 60 * 60 * 1000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
+      const results = await Promise.allSettled([
+        db.getOrdersForRange(yesterdayVN, todayVN),
+        // Báo cáo ca chỉ cần phiếu nhập kho hôm nay -> chỉ tải nhật ký kho từ hôm qua
+        db.getInventoryLogs(new Date(`${yesterdayVN}T00:00:00+07:00`).toISOString()),
         db.getRecipes()
       ]);
-      setOrders(allOrders);
-      setInventoryLogs(allLogs);
-      setOrderItems(allItems);
-      setRecipes(allRecipes);
+
+      const val = (idx: number, fallback: any = []) =>
+        results[idx].status === 'fulfilled' ? (results[idx] as PromiseFulfilledResult<any>).value : fallback;
+
+      // Lỗi mạng -> giữ nguyên số liệu đang hiển thị, không xóa trắng báo cáo
+      if (results[0].status === 'fulfilled') {
+        const rangeData = (results[0] as PromiseFulfilledResult<any>).value;
+        setOrders(rangeData.orders);
+        setOrderItems(rangeData.items);
+      }
+      setInventoryLogs(val(1));
+      setRecipes(val(2));
     } catch (e) {
       console.error('Lỗi khi tải hóa đơn báo cáo:', e);
     } finally {
@@ -48,14 +61,16 @@ export default function DailyReportPage() {
     loadData();
 
     // 1. Realtime listener cho báo cáo ca trực (Đơn hàng, Chi phí, Nhập kho)
-    const unsubscribe = db.subscribeToReportChanges(() => {
-      loadData(true);
-    });
+    // Gom các sự kiện dồn dập thành 1 lần tải lại ngầm để không nghẽn mạng
+    // (trang đang bị ẩn thì không tải, quay lại xem mới tải -> tiết kiệm băng thông Supabase)
+    const scheduleReload = createCoalescedRefresher(() => loadData(true), 3000, 10000, { onlyWhenVisible: true });
+    const unsubReport = db.subscribeToReportChanges(scheduleReload);
+    const unsubOrders = db.subscribeToOrderChanges(scheduleReload);
 
     // 2. Tự động kiểm tra & đồng bộ khi mở sáng màn hình / kết nối mạng lại
     const handleWakeup = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        loadData(true);
+        scheduleReload();
       }
     };
 
@@ -66,7 +81,9 @@ export default function DailyReportPage() {
     }
 
     return () => {
-      unsubscribe();
+      scheduleReload.cancel();
+      unsubReport();
+      unsubOrders();
       if (typeof window !== 'undefined') {
         window.removeEventListener('visibilitychange', handleWakeup);
         window.removeEventListener('focus', handleWakeup);
@@ -131,6 +148,8 @@ export default function DailyReportPage() {
   // 3. Hàm tính toán các chỉ số cho từng ca
   const calculateMetrics = (shiftOrders: any[], shiftLogs: any[], displayOrders: any[] = shiftOrders) => {
     const totalDiscount = shiftOrders.reduce((sum, o) => sum + Number(o.discount || 0), 0);
+    // Tiền khách được giảm nhờ chương trình ưu đãi (đã trừ sẵn vào giá món, chỉ để theo dõi)
+    const promoSavings = shiftOrders.reduce((sum, o) => sum + getPromoSavings(o.order_items || []), 0);
     const grossRevenue = shiftOrders.reduce((sum, o) => sum + Number(o.total_amount || 0), 0) + totalDiscount;
     const actualRevenue = shiftOrders.reduce((sum, o) => sum + Number(o.total_amount || 0), 0);
     const totalCash = shiftOrders.filter(o => o.payment_method === 'Tiền mặt').reduce((sum, o) => sum + Number(o.total_amount || 0), 0);
@@ -145,60 +164,92 @@ export default function DailyReportPage() {
     // Tiền mặt thực tế còn lại trong két cuối ca = Tiền mặt thu - Tiền mặt xuất trả hàng trong ca
     const currentCash = Math.max(0, totalCash - restockCosts);
 
-    // --- Tính toán thống kê bán hàng ---
-    const shiftItems = orderItems.filter(item => shiftOrders.some(o => o.id === item.order_id));
-    const salesMap: { [key: string]: { name: string; quantity: number; price: number; subtotal: number } } = {};
+    // --- Tính toán thống kê bán hàng (Phân loại rõ ràng Tại quán & Mang đi) ---
+    const itemsFromOrders = shiftOrders.flatMap(o => (o.order_items || []).map((it: any) => ({ ...it, order_id: o.id })));
+    const matchedFromOrderItems = orderItems.filter(item => shiftOrders.some(o => o.id === item.order_id));
+    const shiftItems = itemsFromOrders.length > 0 ? itemsFromOrders : matchedFromOrderItems;
+
+    const salesMap: { 
+      [key: string]: { 
+        id: string;
+        product_id: string;
+        name: string; 
+        baseName: string;
+        isTakeaway: boolean;
+        type: 'Tại quán' | 'Mang đi';
+        quantity: number; 
+        price: number; 
+        subtotal: number;
+      } 
+    } = {};
     
     shiftItems.forEach(item => {
       const prodId = item.product_id;
       const qty = Number(item.quantity || 0);
-      const price = Number(item.unit_price || item.products?.price || 0);
-      if (!salesMap[prodId]) {
-        salesMap[prodId] = {
-          name: item.products?.name || item.ten_san_pham || 'Sản phẩm',
+      const price = Number(item.unit_price || item.products?.price || item.price || 0);
+      const parentOrder = shiftOrders.find(o => o.id === item.order_id);
+      const isTakeaway = parentOrder?.table_id === 'tb_mangve' || parentOrder?.tables?.table_name === 'Khách mang về';
+      const key = `${prodId}_${isTakeaway ? 'takeaway' : 'dinein'}`;
+      const rawName = item.products?.name || item.ten_san_pham || item.name || 'Sản phẩm';
+
+      if (!salesMap[key]) {
+        salesMap[key] = {
+          id: key,
+          product_id: prodId,
+          baseName: rawName,
+          name: isTakeaway ? `${rawName} (Mang đi)` : rawName,
+          isTakeaway,
+          type: isTakeaway ? 'Mang đi' : 'Tại quán',
           quantity: 0,
           price: price,
           subtotal: 0
         };
       }
-      salesMap[prodId].quantity += qty;
-      salesMap[prodId].subtotal += (qty * price);
+      salesMap[key].quantity += qty;
+      salesMap[key].subtotal += (Number(item.subtotal || item.thanh_tien) || (qty * price));
+      if (!salesMap[key].price && price) {
+        salesMap[key].price = price;
+      }
     });
 
-    const sortedSales = Object.values(salesMap).sort((a, b) => b.quantity - a.quantity);
+    const sortedSales = Object.values(salesMap).sort((a, b) => {
+      const nameCompare = a.baseName.localeCompare(b.baseName, 'vi', { sensitivity: 'base' });
+      if (nameCompare !== 0) return nameCompare;
+      return (a.isTakeaway ? 1 : 0) - (b.isTakeaway ? 1 : 0);
+    });
 
     let lyDen = 0;
     let lyTrang = 0;
     let lyHoaVan = 0;
     let lyTraTac = 0;
+    // Món KHÔNG dùng ly (Bò húc, Nước suối, món nhân viên chọn "Không dùng ly", topping...)
+    // -> để đối chiếu: Tổng ly đã dùng + Không dùng ly = Tổng món đã bán
+    let noCupCount = 0;
+    const noCupByName: { [name: string]: number } = {};
+    let totalItemsSold = 0;
 
     shiftItems.forEach(item => {
-      const prodId = item.product_id;
       const qty = Number(item.quantity || 0);
-      const cupMatch = item.cup_id || (item.ghi_chu && item.ghi_chu.match(/\[Ly:\s*(ing_ly[a-z]+)\]/)?.[1]);
-      
-      if (cupMatch) {
-        if (cupMatch === 'ing_lyden') lyDen += qty;
-        else if (cupMatch === 'ing_lytrang') lyTrang += qty;
-        else if (cupMatch === 'ing_lyhoavan') lyHoaVan += qty;
-        else if (cupMatch === 'ing_lytratac') lyTraTac += qty;
-      } else {
-        const prodRecipes = recipes.filter(r => r.product_id === prodId);
-        prodRecipes.forEach(r => {
-          if (r.ingredient_id === 'ing_lyden') {
-            lyDen += Number(r.quantity_needed || 0) * qty;
-          } else if (r.ingredient_id === 'ing_lytrang') {
-            lyTrang += Number(r.quantity_needed || 0) * qty;
-          } else if (r.ingredient_id === 'ing_lyhoavan') {
-            lyHoaVan += Number(r.quantity_needed || 0) * qty;
-          } else if (r.ingredient_id === 'ing_lytratac') {
-            lyTraTac += Number(r.quantity_needed || 0) * qty;
-          }
-        });
+
+      // Đếm ly đúng quy tắc trừ kho: chỉ món có ly trong công thức định lượng mới tính ly
+      // (ly nhân viên chọn được ưu tiên; món chọn "Không dùng ly" không tính)
+      const cup = resolveItemCupId(item.product_id, item.name || item.ten_san_pham, item.notes || item.ghi_chu, undefined, recipes);
+      totalItemsSold += qty;
+      if (cup === 'ing_lyden') lyDen += qty;
+      else if (cup === 'ing_lyhoavan') lyHoaVan += qty;
+      else if (cup === 'ing_lytrang') lyTrang += qty;
+      else if (cup === 'ing_lytratac') lyTraTac += qty;
+      else {
+        noCupCount += qty;
+        const noCupName = item.products?.name || item.ten_san_pham || item.name || 'Món';
+        noCupByName[noCupName] = (noCupByName[noCupName] || 0) + qty;
       }
     });
 
     const totalLy = lyDen + lyTrang + lyHoaVan + lyTraTac;
+    const noCupItems = Object.entries(noCupByName)
+      .map(([name, quantity]) => ({ name, quantity }))
+      .sort((a, b) => b.quantity - a.quantity || a.name.localeCompare(b.name, 'vi'));
 
     return {
       orders: displayOrders,
@@ -207,6 +258,7 @@ export default function DailyReportPage() {
       totalCash,
       totalTransfer,
       totalDiscount,
+      promoSavings,
       restockCosts,
       restockExpenses,
       restockItems,
@@ -218,6 +270,9 @@ export default function DailyReportPage() {
         lyTrang,
         lyHoaVan,
         lyTraTac,
+        noCupCount,
+        noCupItems,
+        totalItemsSold,
         totalLy
       }
     };
@@ -346,6 +401,9 @@ function ShiftMetricsSection({ metrics, currentUser, onRefresh }: { metrics: any
   const [expandedOrderItems, setExpandedOrderItems] = useState<any[]>([]);
   const [loadingExpandedItems, setLoadingExpandedItems] = useState<boolean>(false);
 
+  // State lọc món: Tất cả / Tại quán / Mang đi
+  const [salesFilterTab, setSalesFilterTab] = useState<'all' | 'dinein' | 'takeaway'>('all');
+
   // State Modal Hủy đơn kiểm duyệt 2 chiều
   const [cancelModalOrder, setCancelModalOrder] = useState<any | null>(null);
   const [cancelReason, setCancelReason] = useState<string>('');
@@ -459,13 +517,15 @@ function ShiftMetricsSection({ metrics, currentUser, onRefresh }: { metrics: any
       <div className="bg-white p-5 rounded-2xl border border-coffee-light shadow-sm space-y-4">
         <h4 className="font-extrabold text-sm text-coffee-dark uppercase tracking-wider flex items-center justify-between border-b border-coffee-light pb-2.5">
           <span>📊 Báo cáo bán hàng (Món ăn & Ly)</span>
-          <span className="text-[10px] text-coffee-medium font-bold uppercase">Tổng cộng: {metrics.sales.totalLy} ly</span>
+          <span className="text-[10px] text-coffee-medium font-bold uppercase">
+            Tổng món đã bán: {metrics.sales.totalItemsSold} • Tổng ly đã dùng: {metrics.sales.totalLy}
+          </span>
         </h4>
 
         {/* Thống kê chi tiết các loại ly */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-[#FAF6F0] p-4 rounded-2xl border border-coffee-light/60">
+        <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 bg-[#FAF6F0] p-4 rounded-2xl border border-coffee-light/60">
           <div className="text-center space-y-0.5">
-            <span className="text-[10px] text-coffee-medium uppercase font-bold block">Tổng Ly</span>
+            <span className="text-[10px] text-coffee-medium uppercase font-bold block">Tổng ly đã dùng</span>
             <span className="font-black text-base text-coffee-primary">{metrics.sales.totalLy}</span>
           </div>
           <div className="text-center space-y-0.5 border-l border-coffee-light/60">
@@ -484,33 +544,141 @@ function ShiftMetricsSection({ metrics, currentUser, onRefresh }: { metrics: any
             <span className="text-[10px] text-coffee-medium uppercase font-bold block">Ly Trà Tắc AVA</span>
             <span className="font-black text-base text-coffee-dark">{metrics.sales.lyTraTac}</span>
           </div>
+          <div className="text-center space-y-0.5 border-l border-coffee-light/60">
+            <span className="text-[10px] text-gray-500 uppercase font-bold block">Không dùng ly</span>
+            <span className="font-black text-base text-gray-500">{metrics.sales.noCupCount}</span>
+          </div>
         </div>
 
-        {/* Bảng danh sách món ăn đã bán */}
-        <div className="overflow-x-auto rounded-xl border border-coffee-light/80">
-          <table className="w-full text-left border-collapse min-w-[500px]">
-            <thead>
-              <tr className="bg-coffee-light/40 border-b border-coffee-light text-coffee-medium text-[10px] font-extrabold uppercase tracking-wider">
-                <th className="py-2.5 px-3 w-12 text-center">STT</th>
-                <th className="py-2.5 px-3">Tên món</th>
-                <th className="py-2.5 px-3 text-center">Số lượng</th>
-                <th className="py-2.5 px-3 text-right">Đơn giá</th>
-                <th className="py-2.5 px-3 text-right">Thành tiền</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-coffee-light/35">
-              {metrics.sales.sortedSales.map((item: any, index: number) => (
-                <tr key={index} className="hover:bg-coffee-light/10 text-xs font-medium text-coffee-dark transition whitespace-nowrap">
-                  <td className="py-2.5 px-3 text-center text-coffee-medium font-mono">{index + 1}</td>
-                  <td className="py-2.5 px-3 font-extrabold text-coffee-dark">{item.name || item.product_name || 'Món ăn'}</td>
-                  <td className="py-2.5 px-3 text-center font-bold text-coffee-medium">{item.quantity} ly</td>
-                  <td className="py-2.5 px-3 text-right text-coffee-medium">{Number(item.price || 0).toLocaleString('vi-VN')}đ</td>
-                  <td className="py-2.5 px-3 text-right font-bold text-coffee-primary">{Number(item.subtotal || 0).toLocaleString('vi-VN')}đ</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        {/* Đối chiếu: Tổng ly đã dùng + Không dùng ly = Tổng món đã bán */}
+        <div className="text-[11px] text-coffee-medium bg-white border border-dashed border-coffee-light rounded-xl px-3 py-2 leading-relaxed">
+          <span className="font-bold text-coffee-dark">
+            {metrics.sales.totalLy} ly đã dùng + {metrics.sales.noCupCount} món không dùng ly = {metrics.sales.totalItemsSold} món đã bán
+          </span>
+          {metrics.sales.noCupItems.length > 0 && (
+            <span className="block mt-0.5">
+              Không dùng ly: {metrics.sales.noCupItems.map((i: any) => `${i.name} ${i.quantity}`).join(', ')}
+            </span>
+          )}
         </div>
+
+        {/* Thanh lọc phân loại: Tất cả / Tại quán / Mang đi */}
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <div className="flex items-center gap-1.5 bg-[#FAF6F0] p-1 rounded-xl border border-coffee-light/60">
+            <button
+              type="button"
+              onClick={() => setSalesFilterTab('all')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                salesFilterTab === 'all'
+                  ? 'bg-[#4A3525] text-white shadow-2xs'
+                  : 'text-coffee-dark hover:bg-white/60'
+              }`}
+            >
+              Tất cả món ({metrics.sales.sortedSales.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSalesFilterTab('dinein')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                salesFilterTab === 'dinein'
+                  ? 'bg-[#4A3525] text-white shadow-2xs'
+                  : 'text-coffee-dark hover:bg-white/60'
+              }`}
+            >
+              Tại quán ({metrics.sales.sortedSales.filter((i: any) => !i.isTakeaway).length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSalesFilterTab('takeaway')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                salesFilterTab === 'takeaway'
+                  ? 'bg-[#4A3525] text-white shadow-2xs'
+                  : 'text-coffee-dark hover:bg-white/60'
+              }`}
+            >
+              Mang đi ({metrics.sales.sortedSales.filter((i: any) => i.isTakeaway).length})
+            </button>
+          </div>
+        </div>
+
+        {/* Bảng danh sách món ăn đã bán tách riêng dòng Tại quán và Mang đi */}
+        {(() => {
+          const filteredSales = metrics.sales.sortedSales.filter((item: any) => {
+            if (salesFilterTab === 'dinein') return !item.isTakeaway;
+            if (salesFilterTab === 'takeaway') return item.isTakeaway;
+            return true;
+          });
+          const totalFilteredQty = filteredSales.reduce((sum: number, item: any) => sum + (item.quantity || 0), 0);
+          const totalFilteredAmount = filteredSales.reduce((sum: number, item: any) => sum + (item.subtotal || 0), 0);
+
+          return (
+            <div className="overflow-x-auto rounded-xl border border-coffee-light/80">
+              <table className="w-full text-left border-collapse min-w-[550px]">
+                <thead>
+                  <tr className="bg-coffee-light/40 border-b border-coffee-light text-coffee-medium text-[10px] font-extrabold uppercase tracking-wider">
+                    <th className="py-2.5 px-3 w-12 text-center">STT</th>
+                    <th className="py-2.5 px-3">Tên món</th>
+                    <th className="py-2.5 px-3 text-center">Hình thức</th>
+                    <th className="py-2.5 px-3 text-center">Số lượng</th>
+                    <th className="py-2.5 px-3 text-right">Đơn giá</th>
+                    <th className="py-2.5 px-3 text-right">Thành tiền</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-coffee-light/35">
+                  {filteredSales.map((item: any, index: number) => (
+                    <tr key={index} className="hover:bg-coffee-light/10 text-xs font-medium text-coffee-dark transition whitespace-nowrap">
+                      <td className="py-2.5 px-3 text-center text-coffee-medium font-mono">{index + 1}</td>
+                      <td className="py-2.5 px-3 font-extrabold text-coffee-dark">
+                        {item.name || 'Món ăn'}
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          item.isTakeaway 
+                            ? 'bg-amber-100 text-amber-800 border border-amber-200' 
+                            : 'bg-blue-100 text-blue-800 border border-blue-200'
+                        }`}>
+                          {item.type}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-center font-extrabold text-coffee-dark">
+                        {item.quantity} ly
+                      </td>
+                      <td className="py-2.5 px-3 text-right text-coffee-medium">
+                        {Number(item.price || 0).toLocaleString('vi-VN')}đ
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-black text-coffee-primary">
+                        {Number(item.subtotal || 0).toLocaleString('vi-VN')}đ
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredSales.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-6 text-center text-xs text-coffee-medium italic">
+                        Không có dữ liệu cho mục này
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+                {filteredSales.length > 0 && (
+                  <tfoot>
+                    <tr className="bg-[#FAF6F0] border-t-2 border-coffee-light/80 text-xs font-black text-coffee-dark">
+                      <td colSpan={3} className="py-3 px-3 uppercase tracking-wider text-coffee-dark font-extrabold">
+                        Tổng cộng {salesFilterTab === 'dinein' ? 'Tại quán' : salesFilterTab === 'takeaway' ? 'Mang đi' : ''} ({filteredSales.length} dòng):
+                      </td>
+                      <td className="py-3 px-3 text-center font-black text-coffee-primary text-sm font-mono">
+                        {totalFilteredQty} ly
+                      </td>
+                      <td className="py-3 px-3 text-right text-coffee-medium">-</td>
+                      <td className="py-3 px-3 text-right font-black text-coffee-primary text-sm font-mono">
+                        {totalFilteredAmount.toLocaleString('vi-VN')}đ
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Bảng tính dòng tiền thực tế */}
@@ -536,6 +704,14 @@ function ShiftMetricsSection({ metrics, currentUser, onRefresh }: { metrics: any
             <span className="text-red-950">Giảm giá:</span>
             <span className="font-extrabold text-red-950 text-sm">-{metrics.totalDiscount.toLocaleString('vi-VN')}đ</span>
           </div>
+
+          {/* Ưu đãi chương trình (đã trừ trong giá món) */}
+          {metrics.promoSavings > 0 && (
+            <div className="flex justify-between items-center bg-rose-50/60 p-3 rounded-xl border border-rose-200/50 font-bold">
+              <span className="text-rose-900">Ưu đãi chương trình <span className="text-[10px] font-semibold">(đã trừ trong giá món)</span>:</span>
+              <span className="font-extrabold text-rose-900 text-sm">-{metrics.promoSavings.toLocaleString('vi-VN')}đ</span>
+            </div>
+          )}
 
           {/* Chi tiết chi phí nhập trong ca */}
           {metrics.restockItems.length > 0 ? (

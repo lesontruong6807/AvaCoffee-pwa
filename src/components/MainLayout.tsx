@@ -20,7 +20,7 @@ import {
   Loader2,
   BarChart3
 } from 'lucide-react';
-import { getCurrentUser, setCurrentUser, isSupabaseConfigured, mockDb, db } from '@/lib/database';
+import { getCurrentUser, setCurrentUser, logoutCurrentUser, AUTH_CHANGE_EVENT, LOGIN_LOCKED_ERROR, isSupabaseConfigured, mockDb, db } from '@/lib/database';
 
 interface MainLayoutProps {
   children: React.ReactNode;
@@ -56,10 +56,18 @@ export default function MainLayout({ children }: MainLayoutProps) {
       db.validateUserSession(loggedUser).then((res: any) => {
         if (!res.valid) {
           console.warn(`Tài khoản không còn hiệu lực (${res.reason}). Đang đăng xuất...`);
+          // Hiện ngay màn hình đăng nhập (không reload trang: app POS .exe có thể không nạp lại đúng trang)
           setCurrentUser(null);
           setUser(null);
-          window.location.reload();
-        } else if (res.user && (res.user.id !== loggedUser.id || res.user.full_name !== loggedUser.full_name)) {
+        } else if (res.user && (
+          res.user.id !== loggedUser.id ||
+          res.user.full_name !== loggedUser.full_name ||
+          res.user.role !== loggedUser.role ||
+          // Mật khẩu vừa được tự động mã hóa -> cập nhật phiên đăng nhập trên máy theo bản mã hóa
+          res.user.password !== loggedUser.password ||
+          // Máy đang đăng nhập được chuyển sang mã phiên mới (bảo mật v3) -> lưu mã phiên, giữ nguyên đăng nhập
+          res.user.session_token !== (loggedUser as any).session_token
+        )) {
           // Tự động sửa lại đúng thông tin (ví dụ từ Nguyễn Văn Minh sang Lê Phước Long)
           setCurrentUser(res.user);
           setUser(res.user);
@@ -75,9 +83,18 @@ export default function MainLayout({ children }: MainLayoutProps) {
     };
     window.addEventListener('show-toast', handleShowToast);
 
+    // Đăng xuất từ bất kỳ màn hình nào (kể cả màn hình POS của app .exe) -> hiện ngay màn hình đăng nhập
+    const handleAuthChange = () => {
+      setUser(getCurrentUser());
+      setIsUserDropdownOpen(false);
+      setIsMobileMenuOpen(false);
+    };
+    window.addEventListener(AUTH_CHANGE_EVENT, handleAuthChange);
 
-
-    return () => window.removeEventListener('show-toast', handleShowToast);
+    return () => {
+      window.removeEventListener('show-toast', handleShowToast);
+      window.removeEventListener(AUTH_CHANGE_EVENT, handleAuthChange);
+    };
   }, []);
 
   // Tự động ẩn toast sau 3 giây
@@ -95,23 +112,30 @@ export default function MainLayout({ children }: MainLayoutProps) {
     try {
       const user = await db.login(loginUsername, loginPassword);
       if (user) {
+        // Không reload trang: các màn hình con được dựng lại từ đầu sau khi đăng nhập nên tự đọc đúng tài khoản mới
         setCurrentUser(user);
         setUser(user);
-        window.location.reload();
+        setLoginPassword('');
       } else {
         setLoginError('Mã đăng nhập hoặc mật khẩu không chính xác!');
       }
-    } catch (err) {
-      setLoginError('Có lỗi xảy ra khi kết nối cơ sở dữ liệu!');
+    } catch (err: any) {
+      setLoginError(err?.message === LOGIN_LOCKED_ERROR
+        ? 'Nhập sai mật khẩu quá 5 lần. Tài khoản tạm khóa 5 phút, vui lòng thử lại sau!'
+        : 'Có lỗi xảy ra khi kết nối cơ sở dữ liệu!');
     } finally {
       setLoginLoading(false);
     }
   };
 
   const handleLogout = () => {
-    setCurrentUser(null);
+    // Không dùng window.location.reload(): trên app POS .exe, reload ở đường dẫn client-side
+    // có thể không nạp lại được trang -> bấm Đăng xuất như không có tác dụng.
+    logoutCurrentUser();
     setUser(null);
-    window.location.reload();
+    setLoginUsername('');
+    setLoginPassword('');
+    setLoginError('');
   };
 
   if (!mounted) {
@@ -124,6 +148,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
       </div>
     );
   }
+
 
   // MÀN HÌNH ĐĂNG NHẬP BẮT BUỘC NẾU CHƯA CÓ SESSION
   if (!currentUser) {
@@ -197,22 +222,9 @@ export default function MainLayout({ children }: MainLayoutProps) {
             </button>
           </form>
 
-          {/* Hộp thông tin tài khoản demo */}
+          {/* Đã gỡ hộp "Tài khoản thử nghiệm" (hiện công khai mã đăng nhập & mật khẩu Admin thật của quán) */}
           <div className="mt-8 pt-6 border-t border-coffee-light text-center text-xs text-coffee-medium">
-            <p className="font-semibold mb-1.5">Tài khoản thử nghiệm hệ thống:</p>
-            <div className="grid grid-cols-2 gap-2 text-left bg-[#FAF6F0] p-3 rounded-xl border border-coffee-accent/10">
-              <div>
-                <p className="font-bold text-coffee-dark">Quyền Admin:</p>
-                <p className="font-mono text-[10px]">ID: <span className="font-bold">admin</span></p>
-                <p className="font-mono text-[10px]">Pass: <span className="font-bold">123456</span></p>
-              </div>
-              <div>
-                <p className="font-bold text-coffee-dark">Quyền Nhân viên:</p>
-                <p className="font-mono text-[10px]">ID: <span className="font-bold">nv001</span></p>
-                <p className="font-mono text-[10px]">Pass: <span className="font-bold">123456</span></p>
-              </div>
-            </div>
-            <div className="mt-3 text-[10px]">
+            <div className="text-[10px]">
               Chế độ kết nối: {isSupabaseConfigured ? (
                 <span className="text-green-600 font-bold">Supabase Online</span>
               ) : (
@@ -221,6 +233,33 @@ export default function MainLayout({ children }: MainLayoutProps) {
             </div>
           </div>
         </div>
+      </div>
+    );
+  }
+
+  const isPosScreen = pathname === '/pos' || pathname.startsWith('/pos');
+
+  if (isPosScreen) {
+    return (
+      <div className="w-full h-[100dvh] overflow-hidden bg-[#FAF6F0] text-coffee-dark font-sans select-none flex flex-col">
+        {children}
+        {/* Floating Toast Notification */}
+        {toastMessage && (
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[9999] animate-fade-in transition-all duration-300 pointer-events-none">
+            <div className={`px-5 py-3 rounded-2xl shadow-xl border text-xs font-black flex items-center space-x-2.5 backdrop-blur-md ${
+              toastType === 'success' 
+                ? 'bg-emerald-50/95 border-emerald-200 text-emerald-900 shadow-emerald-100/50' 
+                : toastType === 'error'
+                ? 'bg-red-50/95 border-red-200 text-red-900 shadow-red-100/50'
+                : 'bg-blue-50/95 border-blue-200 text-blue-900 shadow-blue-100/50'
+            }`}>
+              <span className="text-sm">
+                {toastType === 'success' ? '✅' : toastType === 'error' ? '❌' : 'ℹ️'}
+              </span>
+              <span>{toastMessage}</span>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -317,7 +356,8 @@ export default function MainLayout({ children }: MainLayoutProps) {
             <span className="text-[10px] text-coffee-accent font-semibold block leading-none mt-0.5">Hóc Môn</span>
           </div>
         </div>
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center space-x-2.5">
+
           {/* User Display Mobile */}
           <div className="text-xs text-right hidden sm:block">
             <p className="font-medium text-coffee-accent">{currentUser?.full_name}</p>
@@ -411,12 +451,14 @@ export default function MainLayout({ children }: MainLayoutProps) {
             )}
           </div>
 
-          {/* User selector dropdown in Desktop Header */}
-          <div className="relative">
-            <button 
-              onClick={() => setIsUserDropdownOpen(!isUserDropdownOpen)}
-              className="flex items-center space-x-3 px-4 py-2 hover:bg-coffee-light rounded-xl transition-all duration-200 border border-coffee-accent/30 bg-coffee-cream/20"
-            >
+          <div className="flex items-center space-x-3">
+
+            {/* User selector dropdown in Desktop Header */}
+            <div className="relative">
+              <button 
+                onClick={() => setIsUserDropdownOpen(!isUserDropdownOpen)}
+                className="flex items-center space-x-3 px-4 py-2 hover:bg-coffee-light rounded-xl transition-all duration-200 border border-coffee-accent/30 bg-coffee-cream/20"
+              >
               <div className="p-1.5 bg-coffee-primary rounded-lg text-white">
                 <UserCheck className="w-4 h-4" />
               </div>
@@ -441,7 +483,8 @@ export default function MainLayout({ children }: MainLayoutProps) {
               </div>
             )}
           </div>
-        </header>
+        </div>
+      </header>
 
         {/* MOBILE SESSION INFO REMOVED */}
 
@@ -468,6 +511,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
           </div>
         </div>
       )}
+
     </div>
   );
 }

@@ -1,5 +1,18 @@
 import { Capacitor } from '@capacitor/core';
-import { db, StoreSettings } from '@/lib/database';
+import { db, StoreSettings, DEFAULT_STORE_SETTINGS, stripCupTag } from '@/lib/database';
+import {
+  preloadReceiptAssets,
+  receiptAssetsReady,
+  renderReceiptCanvas,
+  canvasToEscPos,
+  DEFAULT_RECEIPT_FOOTER,
+  DEFAULT_VAT_RATE
+} from '@/lib/receiptImage';
+
+// Nạp sẵn logo cho bill ảnh ngay khi mở app -> lúc bấm in không phải chờ
+if (typeof window !== 'undefined') {
+  preloadReceiptAssets().catch(() => {});
+}
 
 // Helper to remove Vietnamese diacritics (accents) to ensure correct printing on any device
 export function removeDiacritics(str: string): string {
@@ -47,28 +60,19 @@ export function formatRow(left: string, right: string, totalWidth: number = RECE
   return leftClean + ' '.repeat(spacesNeeded) + rightClean;
 }
 
-// Helper to format item row in 3 columns: Ten mon (22 chars) | SL (5 chars) | Gia (13 chars)
+// Helper to format 3 columns: Tên món | Số lượng | Thành tiền (Chuẩn máy in K80 40 ký tự)
 export function formatThreeColumns(
-  name: string,
-  qty: number,
-  subtotal: number,
-  index: number,
-  totalWidth: number = RECEIPT_WIDTH
-): string[] {
-  const nameWidth = totalWidth - 5 - 13; // 40 - 5 - 13 = 22 chars
-  const cleanName = removeDiacritics(`${index}. ${name}`);
-  const qtyStr = String(qty);
-  const priceStr = `${subtotal.toLocaleString('vi-VN')}d`;
-
-  if (cleanName.length <= nameWidth) {
-    const line = cleanName.padEnd(nameWidth) + qtyStr.padStart(5) + priceStr.padStart(13);
-    return [line];
-  } else {
-    // Tên món dài: Dòng 1 in trọn vẹn tên món, dòng 2 in số lượng & giá căn chuẩn theo cột
-    const line1 = cleanName;
-    const line2 = ''.padEnd(nameWidth) + qtyStr.padStart(5) + priceStr.padStart(13);
-    return [line1, line2];
-  }
+  col1: string,
+  col2: string,
+  col3: string,
+  col1Width: number = 24,
+  col2Width: number = 4,
+  col3Width: number = 10
+): string {
+  const c1 = removeDiacritics(col1).slice(0, col1Width).padEnd(col1Width, ' ');
+  const c2 = removeDiacritics(col2).slice(0, col2Width).padStart(col2Width, ' ');
+  const c3 = removeDiacritics(col3).slice(0, col3Width).padStart(col3Width, ' ');
+  return `${c1} ${c2} ${c3}`;
 }
 
 // ESC/POS Command Builder Class
@@ -150,7 +154,24 @@ export interface OrderItem {
   price: number;
   quantity: number;
   subtotal: number;
-  notes?: string;
+  // Món được giảm giá nhờ chương trình ưu đãi: giá gốc + tên chương trình (in "Gia goc X -> Y")
+  original_price?: number | null;
+  promo_name?: string | null;
+}
+
+/** Chuẩn hóa 1 món (giỏ hàng / chi tiết hóa đơn) thành dòng in bill, giữ thông tin giá gốc ưu đãi */
+export function toReceiptItem(i: any): OrderItem & { notes?: string } {
+  const price = Number(i.price ?? i.unit_price ?? i.don_gia ?? 0);
+  const quantity = Number(i.quantity ?? i.so_luong ?? 1);
+  const original = Number(i.original_price ?? i.don_gia_goc ?? 0);
+  return {
+    name: i.name || i.products?.name || i.ten_san_pham || 'Món',
+    price,
+    quantity,
+    subtotal: Number(i.subtotal ?? i.thanh_tien ?? price * quantity),
+    notes: i.notes ?? i.ghi_chu ?? '',
+    ...(original > price ? { original_price: original, promo_name: i.promo_name ?? i.ten_chuong_trinh ?? '' } : {})
+  };
 }
 
 export interface OrderData {
@@ -161,35 +182,91 @@ export interface OrderData {
   totalAmount: number;
   orderId: string;
   notes?: string;
+  // Bill ảnh: đã thanh toán chưa + phương thức (thiếu thì đoán từ notes như cũ, để tương thích máy bản cũ)
+  isPaid?: boolean;
+  paymentMethod?: 'Tiền mặt' | 'Chuyển khoản';
 }
 
-// Build compact, paper-saving ESC/POS receipt data
-export function buildReceiptBytes(orderData: OrderData, settings?: Partial<StoreSettings>): Uint8Array {
+/** Đơn đã thanh toán chưa: ưu tiên trường isPaid, thiếu thì đoán theo nhãn trong ghi chú (bản cũ) */
+export function resolveIsPaid(orderData: Partial<OrderData>): boolean {
+  if (typeof orderData.isPaid === 'boolean') return orderData.isPaid;
+  return !!orderData.notes && orderData.notes.includes('ĐÃ THANH TOÁN');
+}
+
+/** Ghi chú món sạch để in: bỏ thẻ ly và ghi chú đơn kỹ thuật */
+function cleanItemNoteForBill(notes?: string): string {
+  return stripCupTag(notes || '').replace(/\[Ghi chú đơn:[^\]]*\]/g, '').trim();
+}
+
+/** Chân bill: 1 câu. Còn là câu mặc định cũ -> dùng câu mới; tự đặt câu khác trong cài đặt -> in dòng đầu của câu đó */
+function resolveBillFooter(settings?: Partial<StoreSettings>): string {
+  const custom = (settings?.bill_footer || '').trim();
+  if (!custom || custom === DEFAULT_STORE_SETTINGS.bill_footer.trim()) return DEFAULT_RECEIPT_FOOTER;
+  return custom.split('\n').map(l => l.trim()).find(Boolean) || DEFAULT_RECEIPT_FOOTER;
+}
+
+/**
+ * Dựng dữ liệu in cho 1 bill.
+ * - Mặc định: BILL ẢNH (tiếng Việt có dấu, logo, thuế GTGT, mã QR Techcombank) - vẽ ~15ms, ~40KB.
+ * - Chưa nạp xong ảnh (chờ tối đa 1,5 giây) / không có canvas / lỗi vẽ: tự in BILL CHỮ cũ -> không bao giờ mất bill.
+ */
+export async function buildReceiptBytes(orderData: OrderData, settings?: Partial<StoreSettings>): Promise<Uint8Array> {
+  try {
+    if (typeof document !== 'undefined' && await receiptAssetsReady(1500)) {
+      const canvas = renderReceiptCanvas({
+        tableName: orderData.tableName,
+        items: (orderData.items || []).map((i: any) => ({
+          name: i.name,
+          quantity: Number(i.quantity) || 0,
+          subtotal: Number(i.subtotal) || 0,
+          price: Number(i.price) || 0,
+          original_price: i.original_price,
+          promo_name: i.promo_name,
+          notes: cleanItemNoteForBill(i.notes)
+        })),
+        discount: Number(orderData.discount) || 0,
+        totalAmount: Number(orderData.totalAmount) || 0,
+        isPaid: resolveIsPaid(orderData),
+        paymentMethod: orderData.paymentMethod,
+        notes: orderData.notes,
+        footer: resolveBillFooter(settings),
+        vatRate: typeof settings?.vat_rate === 'number' ? settings.vat_rate : DEFAULT_VAT_RATE
+      });
+      return canvasToEscPos(canvas);
+    }
+  } catch (err) {
+    console.warn('[Bill ảnh] Không vẽ được bill ảnh, in bill chữ dự phòng:', err);
+  }
+  return buildTextReceiptBytes(orderData, settings);
+}
+
+// BILL CHỮ (bản cũ, không dấu) - dùng làm dự phòng khi không vẽ được bill ảnh
+// Build compact, paper-saving ESC/POS receipt data (Tiết kiệm tối đa giấy in, bố cục chuẩn)
+export function buildTextReceiptBytes(orderData: OrderData, settings?: Partial<StoreSettings>): Uint8Array {
   const builder = new EscPosBuilder();
   const timeFormatted = formatShortReceiptTime(new Date());
   const storeName = settings?.store_name || 'AVA COFFEE';
   const divider = '-'.repeat(RECEIPT_WIDTH);
 
-  // 1. Header quán (Bỏ SĐT, dùng địa chỉ mới)
+  // 1. Header quán (Chỉ in tên quán, bỏ địa chỉ & hotline để bill ngắn gọn tiết kiệm giấy)
   builder.alignCenter()
     .fontSizeDouble()
     .bold(true)
     .line(storeName)
     .fontSizeNormal()
-    .bold(false);
+    .bold(false)
+    .line(divider);
 
-  const address = settings?.store_address || 'Le Thi Mai, Xuan Thoi Thuong, Tp. Ho Chi Minh';
-  if (address) {
-    builder.line(removeDiacritics(address));
-  }
-
-  builder.line(divider);
-
-  // 2. Thông tin Bàn & Giờ
+  // 2. Thông tin Bàn & Giờ (Gộp chung 1 dòng để tiết kiệm giấy)
   builder.alignLeft()
     .bold(true)
     .line(formatRow(`BAN: ${orderData.tableName.toUpperCase()}`, timeFormatted, RECEIPT_WIDTH))
     .bold(false);
+
+  // Mã hóa đơn: giúp đối soát từng bill với hệ thống (2 khách gọi món giống nhau vẫn có 2 mã khác nhau)
+  if (orderData.orderId && !orderData.orderId.startsWith('OD-')) {
+    builder.line(`Ma HD: ${orderData.orderId.replace(/^ord_/, '').toUpperCase()}`);
+  }
 
   if (orderData.notes && orderData.notes.trim()) {
     builder.line(`Ghi chu: ${removeDiacritics(orderData.notes.trim())}`);
@@ -197,23 +274,54 @@ export function buildReceiptBytes(orderData: OrderData, settings?: Partial<Store
 
   builder.line(divider);
 
-  // 3. Header 3 cột chuẩn: Ten mon | SL | Gia
-  const colHeader = 'Ten mon'.padEnd(22) + 'SL'.padStart(5) + 'Gia'.padStart(13);
-  builder.line(colHeader);
-  builder.line(divider);
+  // 3. Danh sách món (3 cột: TÊN MÓN - SL - T.TIỀN thay vì x2 x3)
+  builder.bold(true)
+    .line(formatThreeColumns('TEN MON', 'SL', 'T.TIEN', 24, 4, 10))
+    .bold(false)
+    .line(divider);
 
-  // 4. Danh sách món (in 3 cột đầy đủ)
   orderData.items.forEach((item, index) => {
-    const lines = formatThreeColumns(item.name, item.quantity, item.subtotal, index + 1, RECEIPT_WIDTH);
-    lines.forEach(l => builder.line(l));
+    const itemName = `${index + 1}. ${item.name}`;
+    const cleanName = removeDiacritics(itemName);
+    const qtyStr = String(item.quantity);
+    const subtotalStr = `${item.subtotal.toLocaleString('vi-VN')}d`;
+
+    // Nếu tên món vừa vặn trong 24 ký tự
+    if (cleanName.length <= 24) {
+      const lineStr = cleanName.padEnd(24, ' ') + ' ' + qtyStr.padStart(4, ' ') + ' ' + subtotalStr.padStart(10, ' ');
+      builder.line(lineStr);
+    } else {
+      // Tên món dài: In tên món trước, dòng sau in số lượng và thành tiền canh đúng cột
+      builder.line(cleanName);
+      const line2 = ' '.repeat(25) + qtyStr.padStart(4, ' ') + ' ' + subtotalStr.padStart(10, ' ');
+      builder.line(line2);
+    }
+
+    // Món giảm giá theo chương trình ưu đãi: in giá gốc rồi giá chương trình
+    const original = Number(item.original_price || 0);
+    if (original > item.price) {
+      builder.line(`   Gia goc ${original.toLocaleString('vi-VN')}d -> ${item.price.toLocaleString('vi-VN')}d`);
+      const promoName = removeDiacritics((item.promo_name || '').trim());
+      if (promoName) builder.line(`   (${promoName})`.slice(0, RECEIPT_WIDTH));
+    }
   });
 
   builder.line(divider);
 
-  // 5. Tổng tiền (Chi tiết giảm giá nếu có)
+  // 4. Tổng tiền (Chỉ in các dòng thực sự cần thiết)
+  const totalItemsAmount = orderData.items.reduce((sum, item) => sum + item.subtotal, 0);
+  const promoSavings = orderData.items.reduce((sum, item) => {
+    const original = Number(item.original_price || 0);
+    return original > item.price ? sum + (original - item.price) * item.quantity : sum;
+  }, 0);
+  if (promoSavings > 0) {
+    builder.line(formatRow('Tien goc:', `${(totalItemsAmount + promoSavings).toLocaleString('vi-VN')}d`, RECEIPT_WIDTH));
+    builder.line(formatRow('Uu dai chuong trinh:', `-${promoSavings.toLocaleString('vi-VN')}d`, RECEIPT_WIDTH));
+  }
   if (orderData.discount > 0) {
-    const totalItemsAmount = orderData.items.reduce((sum, item) => sum + item.subtotal, 0);
-    builder.line(formatRow('Tien mon:', `${totalItemsAmount.toLocaleString('vi-VN')}d`, RECEIPT_WIDTH));
+    if (promoSavings <= 0) {
+      builder.line(formatRow('Tien mon:', `${totalItemsAmount.toLocaleString('vi-VN')}d`, RECEIPT_WIDTH));
+    }
     builder.line(formatRow('Giam gia:', `-${orderData.discount.toLocaleString('vi-VN')}d`, RECEIPT_WIDTH));
   }
 
@@ -223,7 +331,7 @@ export function buildReceiptBytes(orderData: OrderData, settings?: Partial<Store
     .bold(false)
     .line(divider);
 
-  // 6. Chân trang & Feed đủ khoảng cách tới lưỡi dao cắt (~20mm = feed 5 dòng)
+  // 5. Chân trang
   builder.alignCenter();
   if (settings?.bill_footer && settings.bill_footer.trim()) {
     const lines = settings.bill_footer.split('\n');
@@ -235,85 +343,398 @@ export function buildReceiptBytes(orderData: OrderData, settings?: Partial<Store
     builder.line('CHUC QUY KHACH NGON MIENG');
   }
 
-  // Feed 5 dòng để đẩy trọn vẹn dòng cảm ơn qua khỏi lưỡi dao trước khi cắt
+  // Feed 5 dòng chuẩn cơ học để đẩy toàn bộ chữ qua khỏi lưỡi dao trước khi cắt (chống chém ngang chữ)
   builder.feed(5)
     .cut();
 
   return builder.getBuffer();
 }
 
-// Print order directly via TCP Socket
+// =========================================================================
+// BỘ NHỚ ĐỆM CHỐNG IN TRÙNG LẶP TOÀN CỤC (GLOBAL PRINT LOCK ENGINE)
+// NGUYÊN TẮC VÀNG: Mỗi bill in ĐÚNG 1 LẦN. Chống in trùng lặp tuyệt đối!
+// =========================================================================
+export interface PrintedOrderRecord {
+  printedAt: number;
+  itemCount: number;
+  itemIds: string[];
+  totalAmount?: number;
+  isPaid?: boolean;
+}
+
+const printedOrderHistory = new Map<string, PrintedOrderRecord>();
+
+// Cooldown 15 giây chống mọi trường hợp in lặp (network duplicate, race condition, double click)
+const RECENT_PRINT_COOLDOWN_MS = 15000;
+const recentPrintTimestamps = new Map<string, number>();
+const inFlightPrintKeys = new Set<string>();
+
+/**
+ * Tạo dấu vân tay (Fingerprint) duy nhất đại diện cho nội dung bill
+ * Giúp phát hiện in trùng ngay cả khi mã đơn hàng tạm thời khác nhau
+ */
+export function getOrderFingerprint(orderData: Partial<OrderData>): string {
+  const tablePart = (orderData.tableName || '').trim().toLowerCase();
+  const totalPart = Math.round(orderData.totalAmount || 0);
+  const itemsPart = (orderData.items || [])
+    .map(i => `${removeDiacritics(i.name || '').trim().toLowerCase()}:${i.quantity}`)
+    .sort()
+    .join('|');
+  return `${tablePart}__${totalPart}__${itemsPart}`;
+}
+
+// Khôi phục từ localStorage (đồng bộ xuyên suốt mọi cửa sổ và tab trong máy POS)
+if (typeof window !== 'undefined') {
+  try {
+    const raw = localStorage.getItem('ava_printed_orders_cache');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      for (const [k, v] of Object.entries(parsed)) {
+        printedOrderHistory.set(k, v as PrintedOrderRecord);
+      }
+    }
+  } catch (_) {}
+}
+
+function persistPrintedOrders() {
+  if (typeof window !== 'undefined') {
+    try {
+      const obj: Record<string, PrintedOrderRecord> = {};
+      const now = Date.now();
+      let count = 0;
+      for (const [k, v] of printedOrderHistory.entries()) {
+        if (now - v.printedAt < 24 * 60 * 60 * 1000 && count < 300) {
+          obj[k] = v;
+          count++;
+        }
+      }
+      localStorage.setItem('ava_printed_orders_cache', JSON.stringify(obj));
+    } catch (_) {}
+  }
+}
+
+/**
+ * Kiểm tra xem đơn hàng đã từng được in chưa hoặc vừa in trong 20s gần đây
+ * @param orderId Mã đơn hàng
+ * @param currentItemCount Số lượng món hiện tại
+ * @param orderData Dữ liệu đơn để kiểm tra vân tay nội dung bill
+ */
+export function isOrderAlreadyPrinted(
+  orderId?: string, 
+  currentItemCount?: number, 
+  orderData?: Partial<OrderData>
+): boolean {
+  const now = Date.now();
+
+  // 1. Kiểm tra Cooldown 20 giây theo orderId (trong RAM và localStorage)
+  if (orderId) {
+    let lastTime = recentPrintTimestamps.get(`id:${orderId}`);
+    if (!lastTime && typeof localStorage !== 'undefined') {
+      const lsTime = localStorage.getItem(`ava_last_print_id_${orderId}`);
+      if (lsTime) lastTime = Number(lsTime);
+    }
+    if (lastTime && (now - lastTime < RECENT_PRINT_COOLDOWN_MS)) {
+      if (typeof currentItemCount === 'number') {
+        const record = printedOrderHistory.get(orderId);
+        if (record && currentItemCount > record.itemCount) {
+          return false; // Có món mới gọi thêm -> cho phép in
+        }
+      }
+      return true;
+    }
+  }
+
+  // 2. Kiểm tra Cooldown theo vân tay nội dung bill: CHỈ khi không có mã đơn
+  // (có mã đơn thì 2 đơn khác nhau dù giống hệt món vẫn phải in đủ 2 bill)
+  if (orderData && !orderId) {
+    const fp = getOrderFingerprint(orderData);
+    let lastFpTime = recentPrintTimestamps.get(`fp:${fp}`);
+    if (!lastFpTime && typeof localStorage !== 'undefined') {
+      const lsFp = localStorage.getItem(`ava_last_print_fp_${fp}`);
+      if (lsFp) lastFpTime = Number(lsFp);
+    }
+    if (lastFpTime && (now - lastFpTime < RECENT_PRINT_COOLDOWN_MS)) {
+      return true;
+    }
+  }
+
+  // 3. Kiểm tra theo sổ lưu vết printedOrderHistory (RAM và localStorage)
+  if (orderId) {
+    let record = printedOrderHistory.get(orderId);
+    if (!record && typeof localStorage !== 'undefined') {
+      try {
+        const raw = localStorage.getItem('ava_printed_orders_cache');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed[orderId]) record = parsed[orderId];
+        }
+      } catch (_) {}
+    }
+    if (record) {
+      // Nếu số lượng món hiện tại nhiều hơn số món đã in -> có món mới bổ sung
+      if (typeof currentItemCount === 'number' && currentItemCount > record.itemCount) {
+        return false;
+      }
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function getPrintedOrderInfo(orderId: string): PrintedOrderRecord | undefined {
+  if (!orderId) return undefined;
+  return printedOrderHistory.get(orderId);
+}
+
+/**
+ * Đánh dấu đơn hàng đã được in vào sổ lưu vết toàn cục
+ */
+export function markOrderAsPrinted(
+  orderId: string,
+  detailsOrAction?: {
+    itemCount?: number;
+    itemIds?: string[];
+    totalAmount?: number;
+    isPaid?: boolean;
+  } | 'create' | 'pay'
+) {
+  if (!orderId) return;
+  const now = Date.now();
+  recentPrintTimestamps.set(`id:${orderId}`, now);
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(`ava_last_print_id_${orderId}`, String(now));
+      localStorage.setItem(`ava_global_last_print_time`, String(now));
+    } catch (_) {}
+  }
+
+  const existing = printedOrderHistory.get(orderId);
+
+  let details: Partial<PrintedOrderRecord> = {};
+  if (typeof detailsOrAction === 'object' && detailsOrAction !== null) {
+    details = detailsOrAction;
+  } else if (typeof detailsOrAction === 'string') {
+    details = { isPaid: detailsOrAction === 'pay' };
+  }
+
+  const updated: PrintedOrderRecord = {
+    printedAt: now,
+    itemCount: details.itemCount ?? existing?.itemCount ?? 0,
+    itemIds: details.itemIds ?? existing?.itemIds ?? [],
+    totalAmount: details.totalAmount ?? existing?.totalAmount,
+    isPaid: details.isPaid ?? existing?.isPaid ?? false
+  };
+
+  printedOrderHistory.set(orderId, updated);
+  persistPrintedOrders();
+}
+
+/**
+ * Xóa trạng thái đã in (khi hủy đơn)
+ */
+export function clearPrintLock(orderId: string) {
+  if (!orderId) return;
+  printedOrderHistory.delete(orderId);
+  recentPrintTimestamps.delete(`id:${orderId}`);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(`ava_last_print_id_${orderId}`);
+    } catch (_) {}
+  }
+  persistPrintedOrders();
+}
+
+/**
+ * Kiểm tra quyền in nhanh
+ */
+export function tryAcquirePrintLock(orderId: string, action: 'create' | 'pay' | 'any' = 'any'): boolean {
+  if (!orderId) return true;
+  return !isOrderAlreadyPrinted(orderId);
+}
+
+// =========================================================================
+// CHỐNG IN LẶP THEO MÃ ĐƠN (NGUYÊN TẮC: MỖI ĐƠN CHỈ IN 1 LẦN)
+// Khóa = "mã đơn # danh sách món (tên:số lượng)".
+// - Cùng đơn, cùng món -> chỉ in 1 lần (dù lệnh đến từ quầy, điện thoại hay realtime).
+// - Đơn gọi thêm món -> danh sách món khác -> được in bill mới đầy đủ.
+// - 2 đơn khác nhau dù giống hệt món (2 khách cùng gọi 1 cà phê đá) -> luôn in đủ 2 bill.
+// - Nhân viên chủ động bấm "In bill" (allowReprint) -> luôn in lại.
+// =========================================================================
+const PRINTED_KEYS_STORAGE = 'ava_printed_keys_v2';
+const PRINTED_KEY_TTL_MS = 12 * 60 * 60 * 1000;
+const printedKeys = new Map<string, number>();
+
+if (typeof window !== 'undefined') {
+  try {
+    const raw = localStorage.getItem(PRINTED_KEYS_STORAGE);
+    if (raw) {
+      const now = Date.now();
+      for (const [k, t] of Object.entries(JSON.parse(raw) as Record<string, number>)) {
+        if (now - Number(t) < PRINTED_KEY_TTL_MS) printedKeys.set(k, Number(t));
+      }
+    }
+    // Dọn các khóa in cũ mỗi lần in tạo ra 1 khóa riêng trong localStorage (không bao giờ được xóa,
+    // tích tụ lâu ngày làm đầy bộ nhớ trình duyệt khiến cache dữ liệu POS bị lỗi)
+    const staleKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && (key.startsWith('ava_last_print_fp_') || key.startsWith('ava_last_print_id_'))) {
+        const t = Number(localStorage.getItem(key) || 0);
+        if (Date.now() - t > 24 * 60 * 60 * 1000) staleKeys.push(key);
+      }
+    }
+    staleKeys.forEach(k => localStorage.removeItem(k));
+  } catch (_) {}
+}
+
+export function buildPrintDedupKey(orderId: string, items: Array<{ name?: string; quantity?: number }>): string {
+  const itemsSig = (items || [])
+    .map(i => `${removeDiacritics(i.name || '').trim().toLowerCase()}:${Number(i.quantity || 0)}`)
+    .sort()
+    .join('|');
+  return `${orderId}#${itemsSig}`;
+}
+
+function wasPrintKeyUsed(key: string): boolean {
+  const t = printedKeys.get(key);
+  return !!t && Date.now() - t < PRINTED_KEY_TTL_MS;
+}
+
+function rememberPrintKey(key: string) {
+  const now = Date.now();
+  printedKeys.set(key, now);
+  for (const [k, t] of printedKeys) {
+    if (now - t >= PRINTED_KEY_TTL_MS) printedKeys.delete(k);
+  }
+  // Giữ tối đa 400 khóa gần nhất
+  while (printedKeys.size > 400) {
+    const oldest = printedKeys.keys().next().value;
+    if (oldest === undefined) break;
+    printedKeys.delete(oldest);
+  }
+  try {
+    localStorage.setItem(PRINTED_KEYS_STORAGE, JSON.stringify(Object.fromEntries(printedKeys)));
+  } catch (_) {}
+}
+
+// In hóa đơn trực tiếp từ App Android tới máy in Wi-Fi (TCP 9100)
 export async function printOrderDirect(
   orderData: OrderData,
   printerIP?: string,
-  port?: number
+  port?: number,
+  options?: {
+    force?: boolean;
+    // (giữ để tương thích, không còn tác dụng bỏ qua chống in lặp)
+    isManualUserReprint?: boolean;
+    // Nhân viên chủ động bấm "In bill" / "In lại hóa đơn" -> luôn in lại
+    allowReprint?: boolean;
+  }
 ): Promise<void> {
-  const storeSettings = db.getStoreSettingsSync();
-  const targetIP = printerIP || storeSettings.printer_ip || '192.168.1.232';
-  const targetPort = port || storeSettings.printer_port || 9100;
-
-  // If not running in native Capacitor platform, do not try to open TCP connection
+  // AVA Coffee Hóc Môn không dùng máy POS: chỉ App Android (APK) in thẳng tới máy in qua Wi-Fi (TCP cổng 9100).
+  // Trình duyệt web không mở được kết nối TCP -> báo cho nhân viên biết để in bằng APK.
   if (!Capacitor.isNativePlatform()) {
-    console.log('[Web/Browser Dev Mode] Skipping TCP socket print. Order data:', orderData);
-    return;
+    console.log('[Web] Trình duyệt không in trực tiếp được, chỉ App Android mới in bill. Đơn:', orderData.orderId);
+    throw new Error('Chỉ in được bill trên App Android (APK) của quán.');
   }
 
-  console.log(`[Native Mode] Initiating TCP printing to ${targetIP}:${targetPort}`);
-  
-  let connection: any = null;
-  try {
-    // Dynamic import of the plugin to ensure it's not resolved during web SSR builds
-    const { TCPClient } = await import('@devioarts/capacitor-tcpclient');
+  const orderId = orderData.orderId;
+  const itemCount = orderData.items?.length || 0;
+  const fingerprint = getOrderFingerprint(orderData);
+  const now = Date.now();
+  const allowReprint = options?.allowReprint === true || options?.force === true;
+  const dedupKey = orderId ? buildPrintDedupKey(orderId, orderData.items || []) : undefined;
 
-    const receiptBytes = buildReceiptBytes(orderData, storeSettings);
-    
-    // Create socket connection
-    const connectionId = `printer-${Date.now()}`;
-    connection = TCPClient.createConnection({
-      connectionId,
-      host: targetIP,
-      port: targetPort
-    });
+  const orderLockKey = dedupKey || `fp:${fingerprint}`;
 
-    console.log('[TCP] Connecting to printer...');
-    await connection.connect();
-    
-    console.log('[TCP] Connected. Sending ESC/POS payload...');
-    await connection.write({ data: receiptBytes });
-    
-    console.log('[TCP] Print payload sent successfully.');
-  } catch (error) {
-    console.error('[TCP Print Error] Failed to print order:', error);
-    throw error;
-  } finally {
-    if (connection) {
-      try {
-        console.log('[TCP] Closing connection...');
-        await connection.destroy();
-      } catch (err) {
-        console.error('[TCP Close Error] Failed to destroy connection:', err);
+  // NGUYÊN TẮC: Mỗi đơn chỉ in 1 lần, trừ khi nhân viên chủ động bấm "In bill"
+  if (!allowReprint) {
+    // 1. Đơn này đang được in dở hoặc đã in rồi (theo mã đơn + danh sách món)
+    if (inFlightPrintKeys.has(orderLockKey) || (dedupKey && wasPrintKeyUsed(dedupKey))) {
+      console.log(`[printOrderDirect] BỎ QUA: Đơn ${orderId || fingerprint} đã / đang được in. Không in lặp!`);
+      return;
+    }
+
+    // 2. Lệnh in KHÔNG có mã đơn: chỉ còn cách chống trùng theo nội dung bill trong 15 giây
+    if (!orderId && recentPrintTimestamps.has(orderLockKey)) {
+      const elapsed = now - recentPrintTimestamps.get(orderLockKey)!;
+      if (elapsed < RECENT_PRINT_COOLDOWN_MS) {
+        console.log(`[printOrderDirect] BỎ QUA IN TRÙNG: Bill không mã đơn (${orderData.tableName}) vừa được in cách đây ${elapsed}ms.`);
+        return;
       }
     }
+  }
+
+  // Khóa In-Flight ngay tức thì
+  inFlightPrintKeys.add(orderLockKey);
+  recentPrintTimestamps.set(orderLockKey, now);
+
+  // Đánh dấu ngay lập tức trước khi in để chặn bấm in 2 lần liên tiếp
+  if (orderId) {
+    markOrderAsPrinted(orderId, {
+      itemCount: itemCount,
+      itemIds: (orderData.items || []).map((i: any) => i.product_id || i.id || i.name),
+      totalAmount: orderData.totalAmount,
+      isPaid: orderData.notes?.includes('ĐÃ THANH TOÁN') || orderData.notes?.includes('(ĐÃ THANH TOÁN)')
+    });
+  }
+
+  try {
+    const storeSettings = db.getStoreSettingsSync();
+    const targetIP = printerIP || storeSettings.printer_ip || '192.168.1.232';
+    const targetPort = port || storeSettings.printer_port || 9100;
+    const receiptBytes = await buildReceiptBytes(orderData, storeSettings);
+
+    console.log(`[Native Mode] Initiating TCP printing to ${targetIP}:${targetPort}`);
+    let connection: any = null;
+    try {
+      const { TCPClient } = await import('@devioarts/capacitor-tcpclient');
+      const connectionId = `printer-${Date.now()}`;
+      connection = TCPClient.createConnection({
+        connectionId,
+        host: targetIP,
+        port: targetPort
+      });
+
+      await connection.connect();
+      await connection.write({ data: receiptBytes });
+      if (dedupKey) rememberPrintKey(dedupKey);
+    } catch (error) {
+      console.error('[TCP Print Error] Failed to print order:', error);
+      // In lỗi -> cho phép bấm in lại ngay
+      if (orderId) clearPrintLock(orderId);
+      throw error;
+    } finally {
+      if (connection) {
+        try {
+          await connection.destroy();
+        } catch (_) {}
+      }
+    }
+  } finally {
+    // Luôn giải phóng in-flight lock
+    inFlightPrintKeys.delete(orderLockKey);
   }
 }
 
 // In thử kết nối máy in (Test Ticket)
 export async function printTestTicket(settings?: Partial<StoreSettings>): Promise<{ success: boolean; isWeb?: boolean; message: string }> {
-  // Kiểm tra môi trường Web: Trình duyệt web không thể mở TCP socket trực tiếp
+  // Trình duyệt web không thể mở TCP socket trực tiếp
   if (!Capacitor.isNativePlatform()) {
     return {
       success: false,
       isWeb: true,
-      message: 'Tính năng in trực tiếp qua mạng LAN chỉ hoạt động trên App Android (APK/máy POS). Cấu hình này đã được lưu để máy POS sử dụng!'
+      message: 'Tính năng in trực tiếp qua mạng LAN chỉ hoạt động trên App Android (APK). Cấu hình này đã được lưu để App Android sử dụng!'
     };
   }
 
   const currentSettings = { ...db.getStoreSettingsSync(), ...settings };
   const targetIP = currentSettings.printer_ip || '192.168.1.232';
   const targetPort = Number(currentSettings.printer_port || 9100);
+  const divider = '-'.repeat(RECEIPT_WIDTH);
 
   const builder = new EscPosBuilder();
-  const divider = '-'.repeat(RECEIPT_WIDTH);
   builder.alignCenter()
     .fontSizeDouble()
     .bold(true)
@@ -331,7 +752,7 @@ export async function printTestTicket(settings?: Partial<StoreSettings>): Promis
     .line('KET NOI THANH CONG 100%!')
     .bold(false)
     .line(divider)
-    .feed(5)
+    .feed(4)
     .cut();
 
   const payload = builder.getBuffer();

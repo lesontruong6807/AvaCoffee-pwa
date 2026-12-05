@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { Capacitor } from '@capacitor/core';
-import { db } from '@/lib/database';
+import { db, createCoalescedRefresher, stripCupTag, getCupLabel } from '@/lib/database';
 import { toast } from '@/lib/toast';
 import { 
   CreditCard, 
@@ -121,10 +121,13 @@ export default function PaymentPage() {
 
     loadOrders();
 
-    // 1. Realtime listener cho hóa đơn & chi tiết hóa đơn
-    const unsubscribe = db.subscribeToOrderChanges(() => {
-      loadOrders(true);
-    });
+    // 1. Realtime listener cho hóa đơn & chi tiết hóa đơn (gom sự kiện dồn dập thành 1 lần tải)
+    const scheduleReload = createCoalescedRefresher(() => loadOrders(true), 600, 3000, { onlyWhenVisible: true });
+    const unsubscribeOrders = db.subscribeToOrderChanges(scheduleReload);
+    const unsubscribe = () => {
+      scheduleReload.cancel();
+      unsubscribeOrders();
+    };
 
     // 2. Tự động kiểm tra & đồng bộ khi mở sáng màn hình / kết nối mạng lại (có throttle chống spam)
     let lastWakeup = 0;
@@ -196,6 +199,7 @@ export default function PaymentPage() {
     try {
       await db.payOrder(targetOrder.id, method);
       toast.success(`Thanh toán thành công qua phương thức: ${method}`);
+
     } catch (e) {
       console.error('Lỗi thanh toán:', e);
       toast.error('Gặp lỗi khi xử lý thanh toán.');
@@ -317,25 +321,29 @@ export default function PaymentPage() {
       const { printOrderDirect } = await import('@/lib/printerService');
       
       const itemsForPrint = orderItems.map(item => ({
-        name: item.products?.name || 'San pham',
+        name: item.products?.name || item.ten_san_pham || item.name || 'Món',
         price: item.unit_price || item.products?.price || 0,
         quantity: item.quantity,
-        subtotal: item.subtotal
+        subtotal: item.subtotal,
+        original_price: item.original_price,
+        promo_name: item.promo_name
       }));
 
       await printOrderDirect({
-        tableName: selectedOrder.tables?.table_name || 'Ban khong xac dinh',
-        staffName: selectedOrder.users?.full_name || 'Nhan vien',
+        tableName: selectedOrder.tables?.table_name || 'Bàn',
+        staffName: selectedOrder.users?.full_name || 'Nhân viên',
         items: itemsForPrint,
         discount: selectedOrder.discount || 0,
         totalAmount: selectedOrder.total_amount,
         orderId: selectedOrder.id,
-        notes: selectedOrder.notes || ''
-      });
+        notes: selectedOrder.notes || '',
+        isPaid: selectedOrder.payment_status === 'Đã thanh toán',
+        paymentMethod: selectedOrder.payment_status === 'Đã thanh toán' ? selectedOrder.payment_method : undefined
+      }, undefined, undefined, { allowReprint: true }); // Nhân viên chủ động bấm in lại
       toast.success('Đã gửi lệnh in tới máy in!');
-    } catch (e) {
+    } catch (e: any) {
       console.error('Lỗi khi in hóa đơn:', e);
-      toast.error('Lỗi in bill: Không thể kết nối tới máy in (192.168.1.232:9100)');
+      toast.error(`Lỗi in bill: ${e?.message || 'Không thể kết nối tới máy in. Kiểm tra Wi-Fi / IP máy in trong Cài đặt.'}`);
     }
   };
 
@@ -552,9 +560,12 @@ export default function PaymentPage() {
                                   <div className="space-y-0.5">
                                     <p className="font-bold text-coffee-dark">{item.products?.name || 'Món ăn đã xoá'}</p>
                                     <p className="text-[10px] text-coffee-medium">Đơn giá: {item.unit_price?.toLocaleString('vi-VN') || item.products?.price?.toLocaleString('vi-VN')}đ</p>
-                                    {item.ghi_chu && item.ghi_chu.replace(/\[Ghi chú đơn:[^\]]+\]/g, '').trim() && (
+                                    {item.cup_id && (
+                                      <p className="text-[10px] text-coffee-medium">{getCupLabel(item.cup_id)}</p>
+                                    )}
+                                    {item.ghi_chu && stripCupTag(item.ghi_chu).replace(/\[Ghi chú đơn:[^\]]+\]/g, '').trim() && (
                                       <p className="text-[10px] text-amber-700 italic font-medium">
-                                        📝 {item.ghi_chu.replace(/\[Ghi chú đơn:[^\]]+\]/g, '').trim()}
+                                        📝 {stripCupTag(item.ghi_chu).replace(/\[Ghi chú đơn:[^\]]+\]/g, '').trim()}
                                       </p>
                                     )}
                                   </div>

@@ -16,6 +16,7 @@ import {
   Boxes
 } from 'lucide-react';
 import { db, getCurrentUser } from '@/lib/database';
+import PromotionBanner from '@/components/PromotionBanner';
 
 export default function Home() {
   const [currentUser, setCurrentUser] = useState<any>(null);
@@ -307,6 +308,9 @@ export default function Home() {
           </div>
         </div>
       </div>
+
+      {/* CHƯƠNG TRÌNH ƯU ĐÃI: đang diễn ra / sắp diễn ra (tự ẩn khi không có) */}
+      <PromotionBanner variant="full" />
 
       {/* QUICK ACTIONS GRID (APP LAUNCHER TILE FORMAT) */}
       <div className="space-y-6">

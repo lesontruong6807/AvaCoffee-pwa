@@ -158,6 +158,17 @@ export default function TimeLogPage() {
     if (currentUser) {
       loadLogs(currentUser.id);
     }
+
+    // Tự cập nhật khi Admin duyệt / từ chối / hủy chấm công
+    const unsub = db.subscribeToAttendanceChanges(() => {
+      if (currentUser) {
+        loadLogs(currentUser.id);
+      }
+    });
+
+    return () => {
+      unsub();
+    };
   }, [currentUser]);
 
   // Đồng bộ lại khi thay đổi loại chấm công trên URL

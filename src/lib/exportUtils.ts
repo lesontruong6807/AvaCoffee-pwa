@@ -146,6 +146,7 @@ interface RevenueData {
       transfer: number;
       restockCost: number;
       netCash: number;
+      discount?: number;
     };
     afternoon: {
       ordersCount: number;
@@ -154,6 +155,7 @@ interface RevenueData {
       transfer: number;
       restockCost: number;
       netCash: number;
+      discount?: number;
     };
   };
   paidOrders: Array<{
@@ -170,7 +172,7 @@ interface RevenueData {
     lyDen: number;
     lyTrang: number;
     lyHoaVan: number;
-    lyTraTac: number;
+    lyTraTac?: number;
     totalLy: number;
   };
 }
@@ -192,6 +194,8 @@ export function exportRevenueToExcel(
     [`Từ ngày: ${fromStr}  —  Đến ngày: ${toStr}`],
     [],
     ['TỔNG QUAN KẾT QUẢ KINH DOANH (P&L)'],
+    ['Tổng doanh thu trước giảm giá', fmtVND(data.grossRevenue)],
+    ['Tổng tiền giảm giá / chiết khấu', data.totalDiscount > 0 ? `-${fmtVND(data.totalDiscount)}` : '0đ'],
     ['Doanh thu thuần (Thực nhận)', fmtVND(data.grossRevenue - data.totalDiscount)],
     ['Tổng giá vốn nguyên liệu (COGS tính theo ly)', data.totalCOGS !== undefined ? fmtVND(data.totalCOGS) : '-'],
     ['LỢI NHUẬN GỘP', data.totalCOGS !== undefined ? fmtVND((data.grossRevenue - data.totalDiscount) - data.totalCOGS) : '-'],
@@ -210,6 +214,9 @@ export function exportRevenueToExcel(
     wsData.push(['CA SÁNG (05:30 - 12:00)']);
     wsData.push(['Số lượng đơn hàng ca sáng', `${data.shifts.morning.ordersCount} đơn`]);
     wsData.push(['Doanh thu thực thu ca sáng', fmtVND(data.shifts.morning.actualRevenue)]);
+    if (data.shifts.morning.discount !== undefined) {
+      wsData.push(['Giảm giá / chiết khấu ca sáng', data.shifts.morning.discount > 0 ? `-${fmtVND(data.shifts.morning.discount)}` : '0đ']);
+    }
     wsData.push(['Tiền mặt thu được (Ca sáng)', fmtVND(data.shifts.morning.cash)]);
     wsData.push(['Chuyển khoản thu được (Ca sáng)', fmtVND(data.shifts.morning.transfer)]);
     wsData.push(['Chi phí nhập kho trong ca sáng', `-${fmtVND(data.shifts.morning.restockCost)}`]);
@@ -218,6 +225,9 @@ export function exportRevenueToExcel(
     wsData.push(['CA CHIỀU (16:00 - 21:00)']);
     wsData.push(['Số lượng đơn hàng ca chiều', `${data.shifts.afternoon.ordersCount} đơn`]);
     wsData.push(['Doanh thu thực thu ca chiều', fmtVND(data.shifts.afternoon.actualRevenue)]);
+    if (data.shifts.afternoon.discount !== undefined) {
+      wsData.push(['Giảm giá / chiết khấu ca chiều', data.shifts.afternoon.discount > 0 ? `-${fmtVND(data.shifts.afternoon.discount)}` : '0đ']);
+    }
     wsData.push(['Tiền mặt thu được (Ca chiều)', fmtVND(data.shifts.afternoon.cash)]);
     wsData.push(['Chuyển khoản thu được (Ca chiều)', fmtVND(data.shifts.afternoon.transfer)]);
     wsData.push(['Chi phí nhập kho trong ca chiều', `-${fmtVND(data.shifts.afternoon.restockCost)}`]);
@@ -248,14 +258,16 @@ export function exportRevenueToExcel(
     wsData.push(['Ly Đen AVA', data.sales.lyDen]);
     wsData.push(['Ly Trắng AVA', data.sales.lyTrang]);
     wsData.push(['Ly Hoa Văn', data.sales.lyHoaVan]);
-    wsData.push(['Ly Trà Tắc', data.sales.lyTraTac]);
+    wsData.push(['Ly Trà Tắc', data.sales.lyTraTac || 0]);
     wsData.push([]);
-    wsData.push(['CHI TIẾT MÓN ĂN ĐÃ BÁN (SẮP XẾP GIẢM DẦN)']);
-    wsData.push(['STT', 'Tên sản phẩm', 'Số lượng bán', 'Đơn giá', 'Thành tiền']);
+    wsData.push(['CHI TIẾT MÓN ĂN ĐÃ BÁN (THEO BẢNG CHỮ CÁI A-Z)']);
+    wsData.push(['STT', 'Tên sản phẩm', 'Hình thức', 'Số lượng bán', 'Đơn giá', 'Thành tiền']);
     data.sales.sortedSales.forEach((item, idx) => {
+      const formType = (item as any).type || ((item as any).isTakeaway ? 'Mang đi' : (item.name.includes('(Mang đi)') ? 'Mang đi' : 'Tại quán'));
       wsData.push([
         idx + 1,
         item.name,
+        formType,
         `${item.quantity} ly`,
         fmtVND(item.price),
         fmtVND(item.subtotal)
@@ -349,6 +361,8 @@ export function exportRevenueToPDF(
     startY: 42,
     head: [['Chỉ tiêu tài chính', 'Giá trị']],
     body: [
+      ['Tổng doanh thu (Trước giảm giá)', fmtVND(data.grossRevenue)],
+      ['Tổng tiền giảm giá / chiết khấu', data.totalDiscount > 0 ? `-${fmtVND(data.totalDiscount)}` : '0đ'],
       ['Doanh thu thuần (Thực nhận)', fmtVND(data.grossRevenue - data.totalDiscount)],
       ['Tổng giá vốn nguyên liệu (COGS theo ly)', data.totalCOGS !== undefined ? fmtVND(data.totalCOGS) : '-'],
       ['LỢI NHUẬN GỘP', data.totalCOGS !== undefined ? fmtVND((data.grossRevenue - data.totalDiscount) - data.totalCOGS) : '-'],
@@ -381,6 +395,7 @@ export function exportRevenueToPDF(
       body: [
         ['Số lượng đơn hàng', `${data.shifts.morning.ordersCount} đơn`, `${data.shifts.afternoon.ordersCount} đơn`],
         ['Doanh thu thực thu', fmtVND(data.shifts.morning.actualRevenue), fmtVND(data.shifts.afternoon.actualRevenue)],
+        ['Giảm giá / chiết khấu', data.shifts.morning.discount && data.shifts.morning.discount > 0 ? `-${fmtVND(data.shifts.morning.discount)}` : '0đ', data.shifts.afternoon.discount && data.shifts.afternoon.discount > 0 ? `-${fmtVND(data.shifts.afternoon.discount)}` : '0đ'],
         ['Tiền mặt', fmtVND(data.shifts.morning.cash), fmtVND(data.shifts.afternoon.cash)],
         ['Chuyển khoản', fmtVND(data.shifts.morning.transfer), fmtVND(data.shifts.afternoon.transfer)],
         ['Chi phí nhập kho', `-${fmtVND(data.shifts.morning.restockCost)}`, `-${fmtVND(data.shifts.afternoon.restockCost)}`],
@@ -446,7 +461,7 @@ export function exportRevenueToPDF(
         ['Ly Đen AVA', String(data.sales.lyDen)],
         ['Ly Trắng AVA', String(data.sales.lyTrang)],
         ['Ly Hoa Văn', String(data.sales.lyHoaVan)],
-        ['Ly Trà Tắc', String(data.sales.lyTraTac)],
+        ['Ly Trà Tắc', String(data.sales.lyTraTac || 0)],
       ],
       styles: { font: 'TimesNewRoman', fontSize: 9, cellPadding: 2.5 },
       headStyles: { fillColor: [74, 53, 37], textColor: [255, 255, 255], fontStyle: 'bold' },
@@ -462,31 +477,36 @@ export function exportRevenueToPDF(
 
     doc.setFontSize(11);
     doc.setFont('TimesNewRoman', 'bold');
-    doc.text('CHI TIẾT MÓN ĂN ĐÃ BÁN (XẾP HẠNG GIẢM DẦN)', 14, salesY + 10);
+    doc.text('CHI TIẾT MÓN ĂN ĐÃ BÁN (THEO BẢNG CHỮ CÁI A-Z)', 14, salesY + 10);
 
-    const salesBody = data.sales.sortedSales.map((item, idx) => [
-      idx + 1,
-      item.name,
-      `${item.quantity} ly`,
-      fmtVND(item.price),
-      fmtVND(item.subtotal)
-    ]);
+    const salesBody = data.sales.sortedSales.map((item, idx) => {
+      const formType = (item as any).type || ((item as any).isTakeaway ? 'Mang đi' : (item.name.includes('(Mang đi)') ? 'Mang đi' : 'Tại quán'));
+      return [
+        idx + 1,
+        item.name,
+        formType,
+        `${item.quantity} ly`,
+        fmtVND(item.price),
+        fmtVND(item.subtotal)
+      ];
+    });
 
     autoTable(doc, {
       startY: salesY + 14,
-      head: [['STT', 'Tên sản phẩm', 'Số lượng bán', 'Đơn giá', 'Thành tiền']],
+      head: [['STT', 'Tên sản phẩm', 'Hình thức', 'Số lượng bán', 'Đơn giá', 'Thành tiền']],
       body: salesBody,
       styles: { font: 'TimesNewRoman', fontSize: 8, cellPadding: 2.5 },
       headStyles: { fillColor: [74, 53, 37], textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 9 },
       columnStyles: {
-        0: { cellWidth: 15, halign: 'center' },
-        1: { cellWidth: 75 },
-        2: { cellWidth: 25, halign: 'center' },
-        3: { cellWidth: 25, halign: 'right' },
-        4: { cellWidth: 40, halign: 'right', fontStyle: 'bold' }
+        0: { cellWidth: 12, halign: 'center' },
+        1: { cellWidth: 60 },
+        2: { cellWidth: 24, halign: 'center' },
+        3: { cellWidth: 24, halign: 'center' },
+        4: { cellWidth: 28, halign: 'right' },
+        5: { cellWidth: 34, halign: 'right', fontStyle: 'bold' }
       },
       alternateRowStyles: { fillColor: [250, 246, 240] },
-      margin: { left: 14, right: 14 },
+      margin: { left: 14, right: 14 }
     });
   }
 
@@ -780,7 +800,7 @@ export function exportProductSalesToExcel(
     lyDen: number;
     lyTrang: number;
     lyHoaVan: number;
-    lyTraTac: number;
+    lyTraTac?: number;
     sortedSales: Array<{ name: string; quantity: number; price: number; subtotal: number }>;
   },
   startDate: string,
@@ -798,10 +818,10 @@ export function exportProductSalesToExcel(
     ['Ly Đen AVA', salesData.lyDen],
     ['Ly Trắng AVA', salesData.lyTrang],
     ['Ly Trắng Hoa Văn', salesData.lyHoaVan],
-    ['Ly Trà Tắc', salesData.lyTraTac],
+    ['Ly Trà Tắc', salesData.lyTraTac || 0],
     [],
     ['DANH SÁCH MÓN ĂN BÁN RA (SẮP XẾP SỐ LƯỢNG GIẢM DẦN)'],
-    ['STT', 'Tên sản phẩm', 'Số lượng bán', 'Đơn giá', 'Thành tiền']
+    ['STT', 'Tên sản phẩm', 'Hình thức', 'Số lượng bán', 'Đơn giá', 'Thành tiền']
   ];
 
   let totalQty = 0;
@@ -810,9 +830,11 @@ export function exportProductSalesToExcel(
   salesData.sortedSales.forEach((item, idx) => {
     totalQty += item.quantity;
     totalRevenue += item.subtotal;
+    const formType = (item as any).type || ((item as any).isTakeaway ? 'Mang đi' : (item.name.includes('(Mang đi)') ? 'Mang đi' : 'Tại quán'));
     wsData.push([
       idx + 1,
       item.name,
+      formType,
       `${item.quantity} ly`,
       fmtVND(item.price),
       fmtVND(item.subtotal)
@@ -820,12 +842,13 @@ export function exportProductSalesToExcel(
   });
 
   wsData.push([]);
-  wsData.push(['TỔNG CỘNG', '', `${totalQty} ly`, '', fmtVND(totalRevenue)]);
+  wsData.push(['TỔNG CỘNG', '', '', `${totalQty} ly`, '', fmtVND(totalRevenue)]);
 
   const ws = XLSX.utils.aoa_to_sheet(wsData);
   ws['!cols'] = [
-    { wch: 10 },
-    { wch: 35 },
+    { wch: 8 },
+    { wch: 32 },
+    { wch: 14 },
     { wch: 16 },
     { wch: 16 },
     { wch: 20 }
@@ -842,7 +865,7 @@ export function exportProductSalesToPDF(
     lyDen: number;
     lyTrang: number;
     lyHoaVan: number;
-    lyTraTac: number;
+    lyTraTac?: number;
     sortedSales: Array<{ name: string; quantity: number; price: number; subtotal: number }>;
   },
   startDate: string,
@@ -874,7 +897,7 @@ export function exportProductSalesToPDF(
     startY: 42,
     head: [['Tổng số ly', 'Ly Đen AVA', 'Ly Trắng AVA', 'Ly Hoa Văn', 'Ly Trà Tắc']],
     body: [
-      [`${salesData.totalLy} ly`, `${salesData.lyDen} ly`, `${salesData.lyTrang} ly`, `${salesData.lyHoaVan} ly`, `${salesData.lyTraTac} ly`]
+      [`${salesData.totalLy} ly`, `${salesData.lyDen} ly`, `${salesData.lyTrang} ly`, `${salesData.lyHoaVan} ly`, `${salesData.lyTraTac || 0} ly`]
     ],
     styles: { font: 'TimesNewRoman', fontSize: 9, cellPadding: 3, halign: 'center' },
     headStyles: { fillColor: [74, 53, 37], textColor: [255, 255, 255], fontStyle: 'bold' },
@@ -894,9 +917,11 @@ export function exportProductSalesToPDF(
   const salesTableData = salesData.sortedSales.map((item, idx) => {
     totalQty += item.quantity;
     totalRevenue += item.subtotal;
+    const formType = (item as any).type || ((item as any).isTakeaway ? 'Mang đi' : (item.name.includes('(Mang đi)') ? 'Mang đi' : 'Tại quán'));
     return [
       idx + 1,
       item.name,
+      formType,
       `${item.quantity} ly`,
       fmtVND(item.price),
       fmtVND(item.subtotal)
@@ -906,6 +931,7 @@ export function exportProductSalesToPDF(
   salesTableData.push([
     '',
     'TỔNG CỘNG',
+    '',
     `${totalQty} ly`,
     '',
     fmtVND(totalRevenue)
@@ -913,17 +939,18 @@ export function exportProductSalesToPDF(
 
   autoTable(doc, {
     startY: finalY + 14,
-    head: [['STT', 'Tên sản phẩm', 'Số lượng bán', 'Đơn giá', 'Thành tiền']],
+    head: [['STT', 'Tên sản phẩm', 'Hình thức', 'Số lượng bán', 'Đơn giá', 'Thành tiền']],
     body: salesTableData,
     styles: { font: 'TimesNewRoman', fontSize: 8.5, cellPadding: 2.5 },
     headStyles: { fillColor: [74, 53, 37], textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 9 },
     alternateRowStyles: { fillColor: [250, 246, 240] },
     columnStyles: {
-      0: { cellWidth: 12, halign: 'center' },
-      1: { cellWidth: 70 },
-      2: { cellWidth: 30, halign: 'center', fontStyle: 'bold' },
-      3: { cellWidth: 30, halign: 'right' },
-      4: { cellWidth: 40, halign: 'right', fontStyle: 'bold' }
+      0: { cellWidth: 10, halign: 'center' },
+      1: { cellWidth: 55 },
+      2: { cellWidth: 25, halign: 'center' },
+      3: { cellWidth: 25, halign: 'center', fontStyle: 'bold' },
+      4: { cellWidth: 28, halign: 'right' },
+      5: { cellWidth: 35, halign: 'right', fontStyle: 'bold' }
     },
     margin: { left: 14, right: 14 }
   });
