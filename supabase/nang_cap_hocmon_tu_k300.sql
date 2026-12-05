@@ -11,9 +11,9 @@
 --   2-3. Hàm trừ / cộng kho NGUYÊN TỬ (nhiều máy bán cùng lúc không lệch kho)
 --   4. Kho ảnh món (Supabase Storage)
 --   5. Realtime cho bảng công thức
---   6. Cột giá Mang về / Ngồi lại cho món (để trống = dùng giá bán hiện tại)
---   7. Chương trình ưu đãi
---   8. Bảng cấu hình cửa hàng & máy in (đồng bộ cài đặt giữa các máy)
+--   6. Chương trình ưu đãi
+--   7. Bảng cấu hình cửa hàng & máy in (đồng bộ cài đặt giữa các máy)
+-- KHÔNG thêm / sửa món, giá, công thức. Hóc Môn giữ 1 mức giá như cũ.
 -- KHÔNG có phần bảo mật đăng nhập (để làm sau).
 -- =====================================================================================
 
@@ -206,14 +206,7 @@ END $$;
 
 
 -- -------------------------------------------------------------------------------------
--- 6. GIÁ MANG VỀ / NGỒI LẠI (để trống = app dùng giá bán hiện tại, không đổi giá món nào)
--- -------------------------------------------------------------------------------------
-ALTER TABLE public.sanpham ADD COLUMN IF NOT EXISTS gia_mang_ve NUMERIC;
-ALTER TABLE public.sanpham ADD COLUMN IF NOT EXISTS gia_ngoi_lai NUMERIC;
-
-
--- -------------------------------------------------------------------------------------
--- 7. CHƯƠNG TRÌNH ƯU ĐÃI
+-- 6. CHƯƠNG TRÌNH ƯU ĐÃI
 -- -------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.chuongtrinhuudai (
   id TEXT PRIMARY KEY DEFAULT public.generate_short_id('km_'),
@@ -259,7 +252,7 @@ ALTER TABLE public.hoadondetail ADD COLUMN IF NOT EXISTS ten_chuong_trinh TEXT;
 
 
 -- -------------------------------------------------------------------------------------
--- 8. BẢNG CẤU HÌNH CỬA HÀNG & MÁY IN (trống thì app dùng cài đặt đang lưu trên máy)
+-- 7. BẢNG CẤU HÌNH CỬA HÀNG & MÁY IN (trống thì app dùng cài đặt đang lưu trên máy)
 -- -------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.cauhinh (
     id TEXT PRIMARY KEY,
@@ -280,10 +273,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.cauhinh TO anon, authenticated;
 -- Làm mới bộ nhớ cấu trúc của API để app thấy ngay cột / bảng / hàm mới
 NOTIFY pgrst, 'reload schema';
 
--- Kiểm tra nhanh sau khi chạy: phải ra đủ 2 hàm kho, 2 cột giá, 3 bảng mới
+-- Kiểm tra nhanh sau khi chạy: phải ra đủ 2 hàm kho và 3 bảng mới
 SELECT
   (SELECT string_agg(proname, ', ' ORDER BY proname) FROM pg_proc WHERE proname IN ('ava_tru_kho_ban_hang', 'ava_dieu_chinh_kho')) AS ham_kho,
-  (SELECT string_agg(column_name, ', ' ORDER BY column_name) FROM information_schema.columns
-     WHERE table_schema = 'public' AND table_name = 'sanpham' AND column_name IN ('gia_mang_ve', 'gia_ngoi_lai')) AS cot_gia,
   (SELECT string_agg(table_name, ', ' ORDER BY table_name) FROM information_schema.tables
      WHERE table_schema = 'public' AND table_name IN ('chuongtrinhuudai', 'chuongtrinhuudai_mon', 'cauhinh')) AS bang_moi;

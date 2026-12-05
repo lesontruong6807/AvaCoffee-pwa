@@ -3,7 +3,7 @@
 // =========================================================================
 // TAB ADMIN: CHƯƠNG TRÌNH ƯU ĐÃI
 // - Tạo / sửa / nhân bản / bật tắt / xóa chương trình giảm giá theo món.
-// - Khoảng ngày + khung giờ tùy chọn + áp dụng cho mang về / ngồi lại / cả hai.
+// - Khoảng ngày + khung giờ tùy chọn. Hóc Môn chỉ có 1 mức giá -> mọi chương trình áp dụng cho tất cả đơn.
 // - Món thuộc nhiều chương trình cùng lúc -> POS tự lấy giá thấp nhất.
 // =========================================================================
 
@@ -25,7 +25,6 @@ import {
   type Promotion,
   type PromotionItem,
   type PromoKind,
-  type PromoScope,
   type PromoStatus
 } from '@/lib/promotions';
 import { Gift, Plus, Edit, Copy, Trash2, X, Loader2, AlertTriangle, Clock, CalendarDays, Search } from 'lucide-react';
@@ -61,12 +60,9 @@ function formatMoney(n: number): string {
   return `${Math.round(n).toLocaleString('vi-VN')}đ`;
 }
 
-function basePrices(prod: any): { dinein: number; takeaway: number } {
-  const price = Number(prod?.price || 0);
-  return {
-    dinein: Number(prod?.dinein_price ?? price),
-    takeaway: Number(prod?.takeaway_price ?? price)
-  };
+// AVA Coffee Hóc Môn chỉ có 1 mức giá bán (mang về hay ngồi lại đều cùng giá)
+function basePrice(prod: any): number {
+  return Number(prod?.price || 0);
 }
 
 function emptyPromotion(): Promotion {
@@ -223,32 +219,12 @@ export default function PromotionsManager({ products, categories }: Props) {
   const applyDefaultToAll = () => {
     if (!editing) return;
     updateEditing({ items: editing.items.map(i => ({ ...i, kind: defaultKind, value: defaultValue, takeaway_kind: null, takeaway_value: null })) });
-    toast.info('Đã áp dụng mức giảm cho tất cả món đã chọn (ngồi lại & mang về)');
+    toast.info('Đã áp dụng mức giảm cho tất cả món đã chọn');
   };
 
   const updateItem = (productId: string, patch: Partial<PromotionItem>) => {
     if (!editing) return;
     updateEditing({ items: editing.items.map(i => i.product_id === productId ? { ...i, ...patch } : i) });
-  };
-
-  // Sửa mức giảm MANG VỀ của 1 món (lần đầu sửa thì tách khỏi mức ngồi lại)
-  const updateTakeaway = (item: PromotionItem, patch: { kind?: PromoKind; value?: number }) => {
-    const current = getItemRule(item, true);
-    updateItem(item.product_id, { takeaway_kind: patch.kind ?? current.kind, takeaway_value: patch.value ?? current.value });
-  };
-
-  // Đổi phạm vi áp dụng: chỉ còn 1 hình thức thì gộp mức giảm về 1 dòng
-  const changeScope = (scope: PromoScope) => {
-    if (!editing) return;
-    const items = editing.items.map(i => {
-      if (scope === 'mang_ve') {
-        const rule = getItemRule(i, true);
-        return { ...i, kind: rule.kind, value: rule.value, takeaway_kind: null, takeaway_value: null };
-      }
-      if (scope === 'ngoi_lai') return { ...i, takeaway_kind: null, takeaway_value: null };
-      return i;
-    });
-    updateEditing({ scope, items });
   };
 
   // Cảnh báo trước khi lưu
@@ -261,19 +237,13 @@ export default function PromotionsManager({ products, categories }: Props) {
     editing.items.forEach(i => {
       const prod = productById[i.product_id];
       if (!prod) return;
-      const { dinein, takeaway } = basePrices(prod);
-      const sides: Array<{ label: string; takeawaySide: boolean; base: number }> = [];
-      if (editing.scope !== 'mang_ve') sides.push({ label: 'ngồi lại', takeawaySide: false, base: dinein });
-      if (editing.scope !== 'ngoi_lai') sides.push({ label: 'mang về', takeawaySide: true, base: takeaway });
-      sides.forEach(side => {
-        // Phạm vi "chỉ mang về" dùng mức giảm chính
-        const rule = editing.scope === 'mang_ve' ? getItemRule(i, false) : getItemRule(i, side.takeawaySide);
-        if (!(rule.value > 0)) warnings.push(`${prod.name} (${side.label}): chưa nhập mức giảm.`);
-        else if (rule.kind === 'giam_phan_tram' && rule.value > 100) warnings.push(`${prod.name} (${side.label}): % giảm tối đa 100.`);
-        else if (computePromoPrice(side.base, rule.kind, rule.value) >= side.base) {
-          warnings.push(`${prod.name} (${side.label}): giá ưu đãi không thấp hơn giá gốc (sẽ không được giảm).`);
-        }
-      });
+      const base = basePrice(prod);
+      const rule = getItemRule(i, false);
+      if (!(rule.value > 0)) warnings.push(`${prod.name}: chưa nhập mức giảm.`);
+      else if (rule.kind === 'giam_phan_tram' && rule.value > 100) warnings.push(`${prod.name}: % giảm tối đa 100.`);
+      else if (computePromoPrice(base, rule.kind, rule.value) >= base) {
+        warnings.push(`${prod.name}: giá ưu đãi không thấp hơn giá gốc (sẽ không được giảm).`);
+      }
     });
     // Món đang nằm trong chương trình khác trùng thời gian -> báo để admin biết POS sẽ lấy giá thấp nhất
     const overlapping = promotions.filter(p =>
@@ -298,7 +268,7 @@ export default function PromotionsManager({ products, categories }: Props) {
     if (useTimeWindow && (!editing.start_time || !editing.end_time || editing.start_time === editing.end_time)) {
       toast.error('Khung giờ chưa hợp lệ'); return;
     }
-    const rules = editing.items.flatMap(i => editing.scope === 'tat_ca' ? [getItemRule(i, false), getItemRule(i, true)] : [getItemRule(i, false)]);
+    const rules = editing.items.map(i => getItemRule(i, false));
     if (rules.some(r => !(r.value > 0))) {
       toast.error('Còn món chưa nhập mức giảm (ô đang trống hoặc bằng 0)'); return;
     }
@@ -518,22 +488,6 @@ export default function PromotionsManager({ products, categories }: Props) {
                 )}
               </div>
 
-              <div className="sm:col-span-2 space-y-1">
-                <span className="font-bold text-coffee-dark">Áp dụng cho</span>
-                <div className="flex flex-wrap gap-2">
-                  {(Object.keys(PROMO_SCOPE_LABELS) as PromoScope[]).map(scope => (
-                    <button
-                      key={scope}
-                      type="button"
-                      onClick={() => changeScope(scope)}
-                      className={`px-3 py-2 rounded-xl border font-bold ${editing.scope === scope ? 'bg-coffee-primary text-white border-coffee-primary' : 'bg-white text-coffee-dark border-coffee-light hover:bg-coffee-light'}`}
-                    >
-                      {PROMO_SCOPE_LABELS[scope]}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
               <div className="sm:col-span-2 p-3 rounded-2xl bg-[#FAF6F0] border border-coffee-light space-y-2">
                 <span className="font-bold text-coffee-dark">Mức giảm mặc định cho món được chọn</span>
                 <div className="flex flex-wrap items-center gap-2">
@@ -577,7 +531,7 @@ export default function PromotionsManager({ products, categories }: Props) {
                       </div>
                       {catProducts.map(prod => {
                         const item = editing.items.find(i => i.product_id === prod.id);
-                        const { dinein, takeaway } = basePrices(prod);
+                        const price = basePrice(prod);
                         return (
                           <div key={prod.id} className={`flex flex-wrap items-center gap-2 p-2 rounded-xl border ${item ? 'bg-rose-50/60 border-rose-200' : 'bg-white border-gray-100'}`}>
                             <label className="flex items-center gap-2 flex-1 min-w-[160px] cursor-pointer">
@@ -586,30 +540,17 @@ export default function PromotionsManager({ products, categories }: Props) {
                             </label>
                             {item ? (
                               <div className="w-full space-y-1.5 pl-6">
-                                {/* Ngồi lại (hoặc mức chung khi chỉ áp dụng 1 hình thức) */}
                                 <RuleRow
-                                  label={editing.scope === 'mang_ve' ? 'Mang về' : 'Ngồi lại'}
+                                  label="Giá ưu đãi"
                                   kind={item.kind}
                                   value={item.value}
-                                  basePrice={editing.scope === 'mang_ve' ? takeaway : dinein}
+                                  basePrice={price}
                                   onKind={kind => updateItem(prod.id, { kind })}
                                   onValue={value => updateItem(prod.id, { value })}
                                 />
-                                {editing.scope === 'tat_ca' && (
-                                  <RuleRow
-                                    label="Mang về"
-                                    kind={getItemRule(item, true).kind}
-                                    value={getItemRule(item, true).value}
-                                    basePrice={takeaway}
-                                    hint={itemHasTakeawayOverride(item) ? undefined : '(giống ngồi lại)'}
-                                    onKind={kind => updateTakeaway(item, { kind })}
-                                    onValue={value => updateTakeaway(item, { value })}
-                                    onReset={itemHasTakeawayOverride(item) ? () => updateItem(prod.id, { takeaway_kind: null, takeaway_value: null }) : undefined}
-                                  />
-                                )}
                               </div>
                             ) : (
-                              <span className="text-[11px] text-coffee-medium">{formatMoney(dinein)}{takeaway !== dinein ? ` / mang về ${formatMoney(takeaway)}` : ''}</span>
+                              <span className="text-[11px] text-coffee-medium">{formatMoney(price)}</span>
                             )}
                           </div>
                         );

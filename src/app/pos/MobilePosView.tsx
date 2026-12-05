@@ -244,14 +244,8 @@ export default function MobilePosView({ onSwitchToDesktop }: MobilePosViewProps)
     };
   }, []);
 
-  // Tính đơn giá theo hình thức (Mang về vs Ngồi lại)
-  const getProductBasePrice = (prod: any) => {
-    const isTakeaway = selectedTable?.table_name === 'Khách mang về' || selectedTable?.id === 'tb_mangve';
-    if (isTakeaway) {
-      return Number(prod.takeaway_price ?? prod.gia_mang_ve ?? prod.price ?? 0);
-    }
-    return Number(prod.dinein_price ?? prod.gia_ngoi_lai ?? prod.price ?? 0);
-  };
+  // AVA Coffee Hóc Môn chỉ có 1 mức giá bán (cột don_gia), mang về hay ngồi lại đều cùng giá
+  const getProductBasePrice = (prod: any) => Number(prod.price ?? 0);
 
   // Giá bán + chương trình ưu đãi đang chạy (món thuộc nhiều chương trình -> lấy giá thấp nhất)
   const getProductPricing = (prod: any) => {
@@ -607,7 +601,7 @@ export default function MobilePosView({ onSwitchToDesktop }: MobilePosViewProps)
         'c_yaourt': 3,
         'c_douongkhac': 4,
         'c_soda': 5,
-        'c_nuocep': 6,
+        'c_sualac': 6,
         'c_nuocngot': 7,
         'c_topping': 8,
         'c_monan': 9
@@ -838,7 +832,7 @@ export default function MobilePosView({ onSwitchToDesktop }: MobilePosViewProps)
                           : isOccupied
                           ? 'Đang có khách • Bấm để xem'
                           : isTbTakeaway
-                          ? 'Giá bán mang về • Bấm để bán'
+                          ? 'Khách mang về • Bấm để bán'
                           : 'Bàn trống • Bán mới'}
                       </p>
                     </div>

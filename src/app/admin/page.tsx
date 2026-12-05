@@ -133,8 +133,6 @@ export default function AdminPage() {
   const [editingProduct, setEditingProduct] = useState<any>(null);
   const [prodName, setProdName] = useState('');
   const [prodPrice, setProdPrice] = useState(0);
-  const [prodTakeawayPrice, setProdTakeawayPrice] = useState(0);
-  const [prodDineinPrice, setProdDineinPrice] = useState(0);
   const [prodSearchQuery, setProdSearchQuery] = useState('');
   const [prodSelectedCategory, setProdSelectedCategory] = useState('all');
   const [prodBaseCost, setProdBaseCost] = useState(0);
@@ -722,8 +720,6 @@ export default function AdminPage() {
     setEditingProduct(null);
     setProdName('');
     setProdPrice(0);
-    setProdTakeawayPrice(0);
-    setProdDineinPrice(0);
     setProdBaseCost(0);
     setProdCategoryId(categories[0]?.id || '');
     setProdImageUrl('');
@@ -739,8 +735,6 @@ export default function AdminPage() {
     setEditingProduct(prod);
     setProdName(prod.name);
     setProdPrice(prod.price);
-    setProdTakeawayPrice(prod.takeaway_price ?? prod.price ?? 0);
-    setProdDineinPrice(prod.dinein_price ?? prod.price ?? 0);
     setProdBaseCost(prod.base_cost || 0);
     setProdCategoryId(prod.category_id);
     setProdImageUrl(prod.image_url || '');
@@ -967,9 +961,7 @@ export default function AdminPage() {
       toast.error('Vui lòng nhập tên đồ uống!');
       return;
     }
-    const takeaway = Number(prodTakeawayPrice || 0);
-    const dinein = Number(prodDineinPrice || 0);
-    if (takeaway <= 0 && dinein <= 0) {
+    if (prodPrice <= 0) {
       toast.error('Vui lòng nhập giá bán lớn hơn 0đ!');
       return;
     }
@@ -981,13 +973,9 @@ export default function AdminPage() {
     setSavingProduct(true);
     try {
       const cleanRecipes = flattenRecipeRows();
-      const finalTakeaway = takeaway > 0 ? takeaway : dinein;
-      const finalDinein = dinein > 0 ? dinein : takeaway;
       const productPayload = {
         name: prodName.trim(),
-        price: finalTakeaway,
-        takeaway_price: finalTakeaway,
-        dinein_price: finalDinein,
+        price: Number(prodPrice),
         category_id: prodCategoryId,
         image_url: prodImageUrl || '/logo.jpg',
         status: prodStatus,
@@ -4200,12 +4188,8 @@ export default function AdminPage() {
                           <strong className="text-coffee-medium">{(prod.cost_price || 0).toLocaleString('vi-VN')}đ</strong>
                         </p>
                         <p className="flex justify-between">
-                          <span className="text-amber-800 font-semibold">Mang đi:</span>
-                          <strong className="text-amber-700 font-black">{(prod.takeaway_price ?? prod.price ?? 0).toLocaleString('vi-VN')}đ</strong>
-                        </p>
-                        <p className="flex justify-between">
-                          <span className="text-coffee-primary font-semibold">Tại quán:</span>
-                          <strong className="text-coffee-primary font-black">{(prod.dinein_price ?? prod.price ?? 0).toLocaleString('vi-VN')}đ</strong>
+                          <span className="text-coffee-medium">Giá bán:</span>
+                          <strong className="text-coffee-primary font-black">{Number(prod.price || 0).toLocaleString('vi-VN')}đ</strong>
                         </p>
                       </div>
 
@@ -5744,9 +5728,8 @@ export default function AdminPage() {
       {/* POPUP FORM CRUD SẢN PHẨM MỞ RỘNG (ĐỊNH MỨC & GIÁ VỐN) */}
       {isProductModalOpen && (() => {
         const estCost = calculateTotalEstimatedCost();
-        const refPrice = Number(prodTakeawayPrice || prodDineinPrice || 0);
-        const profit = refPrice - estCost;
-        const profitMargin = refPrice > 0 ? Math.round((profit / refPrice) * 100) : 0;
+        const profit = Number(prodPrice || 0) - estCost;
+        const profitMargin = Number(prodPrice || 0) > 0 ? Math.round((profit / Number(prodPrice)) * 100) : 0;
 
         return (
           <div className="fixed inset-0 z-[100] bg-black/60 backdrop-blur-sm overflow-y-auto p-3 sm:p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] flex justify-center items-start sm:items-center">
@@ -5757,7 +5740,7 @@ export default function AdminPage() {
                     {editingProduct ? 'Cập nhật đồ uống & Định mức' : 'Thêm đồ uống mới'}
                   </h3>
                   <p className="text-xs text-coffee-medium mt-0.5">
-                    Tùy chỉnh giá mang đi, giá tại quán, phân loại, ảnh, và công thức định lượng trừ kho
+                    Tùy chỉnh giá bán, phân loại, ảnh, và công thức định lượng trừ kho
                   </p>
                 </div>
                 <button onClick={() => setIsProductModalOpen(false)} className="p-1.5 hover:bg-coffee-light rounded-xl text-coffee-medium">
@@ -5766,8 +5749,8 @@ export default function AdminPage() {
               </div>
 
               <form onSubmit={handleSaveProduct} className="space-y-5 text-xs">
-                {/* 1. Thông tin cơ bản & 2 mức giá */}
-                <div className="space-y-3">
+                {/* 1. Thông tin cơ bản */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {/* Tên món */}
                   <div className="space-y-1.5">
                     <label className="font-bold text-coffee-medium uppercase">Tên đồ uống *</label>
@@ -5775,47 +5758,25 @@ export default function AdminPage() {
                       type="text"
                       value={prodName}
                       onChange={(e) => setProdName(e.target.value)}
-                      placeholder="VD: Cà phê sữa muối, Nước ép thơm..."
+                      placeholder="VD: Cà phê sữa muối..."
                       className="w-full bg-[#FAF6F0] px-4 py-2.5 rounded-2xl border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark font-medium"
                       required
                     />
                   </div>
 
-                  {/* 2 mục giá: Giá mang đi & Giá tại quán */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="space-y-1.5">
-                      <label className="font-bold text-coffee-medium uppercase flex items-center justify-between">
-                        <span>Giá mang đi (VND) *</span>
-                        <span className="text-[10px] text-amber-700 font-extrabold uppercase bg-amber-100 px-1.5 py-0.5 rounded">Takeaway</span>
-                      </label>
-                      <input
-                        type="number"
-                        value={prodTakeawayPrice || ''}
-                        onChange={(e) => setProdTakeawayPrice(Number(e.target.value))}
-                        placeholder="VD: 25000"
-                        className="w-full bg-[#FAF6F0] px-4 py-2.5 rounded-2xl border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark font-bold"
-                        min={0}
-                        step={1000}
-                        required
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label className="font-bold text-coffee-medium uppercase flex items-center justify-between">
-                        <span>Giá tại quán (VND) *</span>
-                        <span className="text-[10px] text-coffee-primary font-extrabold uppercase bg-coffee-cream/40 px-1.5 py-0.5 rounded">Tại quán</span>
-                      </label>
-                      <input
-                        type="number"
-                        value={prodDineinPrice || ''}
-                        onChange={(e) => setProdDineinPrice(Number(e.target.value))}
-                        placeholder="VD: 30000"
-                        className="w-full bg-[#FAF6F0] px-4 py-2.5 rounded-2xl border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark font-bold"
-                        min={0}
-                        step={1000}
-                        required
-                      />
-                    </div>
+                  {/* Giá bán (Hóc Môn chỉ có 1 mức giá) */}
+                  <div className="space-y-1.5">
+                    <label className="font-bold text-coffee-medium uppercase">Giá bán (VND) *</label>
+                    <input
+                      type="number"
+                      value={prodPrice || ''}
+                      onChange={(e) => setProdPrice(Number(e.target.value))}
+                      placeholder="VD: 25000"
+                      className="w-full bg-[#FAF6F0] px-4 py-2.5 rounded-2xl border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark font-bold"
+                      min={0}
+                      step={1000}
+                      required
+                    />
                   </div>
                 </div>
 

@@ -87,7 +87,7 @@ export const PROMO_KIND_LABELS: Record<PromoKind, string> = {
 };
 
 export const PROMO_SCOPE_LABELS: Record<PromoScope, string> = {
-  tat_ca: 'Mang về & ngồi lại',
+  tat_ca: 'Tất cả đơn',
   mang_ve: 'Chỉ mang về',
   ngoi_lai: 'Chỉ ngồi lại'
 };

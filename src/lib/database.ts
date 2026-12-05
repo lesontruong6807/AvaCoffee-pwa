@@ -54,16 +54,6 @@ if (typeof window !== 'undefined') {
       localStorage.removeItem('ava_current_user');
     }
 
-    // Dọn cache POS cũ khi có đợt cập nhật menu mới (2 bảng giá mang về / ngồi lại)
-    const menuVersion = 'v3_hocmon_dual_pricing';
-    if (localStorage.getItem('ava_menu_version') !== menuVersion) {
-      localStorage.removeItem('ava_products');
-      localStorage.removeItem('ava_pos_cache_products');
-      localStorage.removeItem('ava_pos_cache_categories');
-      localStorage.removeItem('ava_categories');
-      localStorage.removeItem('ava_recipes');
-      localStorage.setItem('ava_menu_version', menuVersion);
-    }
   } catch (e) {}
 }
 
@@ -1620,17 +1610,6 @@ function isMissingTableError(error: any): boolean {
   return code === '42P01' || code === 'PGRST205' || /could not find the table|relation .* does not exist/i.test(String(error.message || ''));
 }
 
-/** Ghi bảng sanpham. Supabase Hóc Môn chưa chạy file SQL nâng cấp (thiếu cột gia_mang_ve / gia_ngoi_lai)
- *  -> tự bỏ 2 cột giá đó rồi ghi lại, Admin vẫn thêm / sửa món bình thường */
-async function writeProductRow<T>(row: Record<string, any>, run: (r: Record<string, any>) => PromiseLike<T>): Promise<T> {
-  const result: any = await run(row);
-  if (result?.error && isMissingColumnError(result.error) && ('gia_mang_ve' in row || 'gia_ngoi_lai' in row)) {
-    const { gia_mang_ve, gia_ngoi_lai, ...rest } = row;
-    return run(rest);
-  }
-  return result;
-}
-
 /** Chèn chi tiết hóa đơn. Chưa chạy file SQL v3 (thiếu cột giá gốc) -> tự bỏ cột ưu đãi rồi chèn lại, không bao giờ mất món */
 async function insertOrderDetails(rows: any[]) {
   const result = await supabase!.from('hoadondetail').insert(rows);
@@ -1677,8 +1656,6 @@ const mapProductToClient = (p: any) => p ? {
   category_id: p.id_danh_muc,
   name: p.ten_san_pham,
   price: Number(p.don_gia),
-  takeaway_price: p.gia_mang_ve !== null && p.gia_mang_ve !== undefined ? Number(p.gia_mang_ve) : Number(p.don_gia),
-  dinein_price: p.gia_ngoi_lai !== null && p.gia_ngoi_lai !== undefined ? Number(p.gia_ngoi_lai) : Number(p.don_gia),
   cost_price: Number(p.gia_von),
   image_url: p.hinh_anh,
   status: p.trang_thai,
@@ -2436,20 +2413,17 @@ export const db = {
   async createProduct(product: any) {
     cachedProducts = null;
     if (isSupabaseConfigured && supabase) {
-      const sb = supabase;
-      const { data, error } = await writeProductRow({
+      const { data, error } = await supabase.from('sanpham').insert([{
         id: product.id || generateShortId('p_'),
         id_danh_muc: product.category_id,
         ten_san_pham: product.name,
         don_vi_tinh: product.don_vi_tinh || 'Ly',
         don_gia: product.price,
-        gia_mang_ve: product.takeaway_price ?? product.price,
-        gia_ngoi_lai: product.dinein_price ?? product.price,
         gia_von: product.cost_price,
         hinh_anh: product.image_url,
         mo_ta: product.mo_ta || '',
         trang_thai: product.status
-      }, r => sb.from('sanpham').insert([r]).select());
+      }]).select();
       if (!error && data) return mapProductToClient(data[0]);
     }
     const products = mockDb.getProducts();
@@ -2467,15 +2441,12 @@ export const db = {
       if (updates.name !== undefined) dbUpdates.ten_san_pham = updates.name;
       if (updates.don_vi_tinh !== undefined) dbUpdates.don_vi_tinh = updates.don_vi_tinh;
       if (updates.price !== undefined) dbUpdates.don_gia = updates.price;
-      if (updates.takeaway_price !== undefined) dbUpdates.gia_mang_ve = updates.takeaway_price;
-      if (updates.dinein_price !== undefined) dbUpdates.gia_ngoi_lai = updates.dinein_price;
       if (updates.cost_price !== undefined) dbUpdates.gia_von = updates.cost_price;
       if (updates.image_url !== undefined) dbUpdates.hinh_anh = updates.image_url;
       if (updates.mo_ta !== undefined) dbUpdates.mo_ta = updates.mo_ta;
       if (updates.status !== undefined) dbUpdates.trang_thai = updates.status;
 
-      const sb = supabase;
-      const { data, error } = await writeProductRow(dbUpdates, r => sb.from('sanpham').update(r).eq('id', id).select());
+      const { data, error } = await supabase.from('sanpham').update(dbUpdates).eq('id', id).select();
       if (!error && data) return mapProductToClient(data[0]);
     }
     const products = mockDb.getProducts();
@@ -2520,9 +2491,7 @@ export const db = {
   async createProductWithRecipe(
     productData: {
       name: string;
-      price?: number;
-      takeaway_price?: number;
-      dinein_price?: number;
+      price: number;
       category_id: string;
       image_url?: string;
       status: 'Còn hàng' | 'Hết hàng';
@@ -2544,23 +2513,22 @@ export const db = {
     }
     calculatedCost = Math.round(calculatedCost);
 
-    const takeawayPrice = Number(productData.takeaway_price ?? productData.price ?? 0);
-    const dineinPrice = Number(productData.dinein_price ?? productData.price ?? 0);
 
     if (isSupabaseConfigured && supabase) {
-      // 1. Tạo sản phẩm (dùng chính xác cột don_gia, gia_mang_ve, gia_ngoi_lai trong schema CSDL)
-      const sb = supabase;
-      const { data: newProd, error: prodErr } = await writeProductRow({
+      // 1. Tạo sản phẩm (dùng chính xác cột don_gia trong schema CSDL)
+      const { data: newProd, error: prodErr } = await supabase
+        .from('sanpham')
+        .insert([{
           id: prodId,
           ten_san_pham: productData.name.trim(),
-          don_gia: takeawayPrice,
-          gia_mang_ve: takeawayPrice,
-          gia_ngoi_lai: dineinPrice,
+          don_gia: Number(productData.price),
           gia_von: calculatedCost,
           id_danh_muc: productData.category_id,
           hinh_anh: productData.image_url || '/logo.jpg',
           trang_thai: productData.status
-        }, r => sb.from('sanpham').insert([r]).select().single());
+        }])
+        .select()
+        .single();
 
       if (prodErr) throw prodErr;
 
@@ -2588,9 +2556,7 @@ export const db = {
       const newProd = {
         id: prodId,
         name: productData.name.trim(),
-        price: takeawayPrice,
-        takeaway_price: takeawayPrice,
-        dinein_price: dineinPrice,
+        price: Number(productData.price),
         cost_price: calculatedCost,
         category_id: productData.category_id,
         image_url: productData.image_url || '/logo.jpg',
@@ -2624,9 +2590,7 @@ export const db = {
     productId: string,
     productData: {
       name: string;
-      price?: number;
-      takeaway_price?: number;
-      dinein_price?: number;
+      price: number;
       category_id: string;
       image_url?: string;
       status: 'Còn hàng' | 'Hết hàng';
@@ -2646,22 +2610,22 @@ export const db = {
     }
     calculatedCost = Math.round(calculatedCost);
 
-    const takeawayPrice = Number(productData.takeaway_price ?? productData.price ?? 0);
-    const dineinPrice = Number(productData.dinein_price ?? productData.price ?? 0);
 
     if (isSupabaseConfigured && supabase) {
-      // 1. Cập nhật thông tin món (dùng chính xác cột don_gia, gia_mang_ve, gia_ngoi_lai trong schema CSDL)
-      const sb = supabase;
-      const { data: updatedProd, error: prodErr } = await writeProductRow({
+      // 1. Cập nhật thông tin món (dùng chính xác cột don_gia trong schema CSDL)
+      const { data: updatedProd, error: prodErr } = await supabase
+        .from('sanpham')
+        .update({
           ten_san_pham: productData.name.trim(),
-          don_gia: takeawayPrice,
-          gia_mang_ve: takeawayPrice,
-          gia_ngoi_lai: dineinPrice,
+          don_gia: Number(productData.price),
           gia_von: calculatedCost,
           id_danh_muc: productData.category_id,
           hinh_anh: productData.image_url || '/logo.jpg',
           trang_thai: productData.status
-        }, r => sb.from('sanpham').update(r).eq('id', productId).select().single());
+        })
+        .eq('id', productId)
+        .select()
+        .single();
 
       if (prodErr) throw prodErr;
 
@@ -2690,9 +2654,7 @@ export const db = {
         products[pIdx] = {
           ...products[pIdx],
           name: productData.name.trim(),
-          price: takeawayPrice,
-          takeaway_price: takeawayPrice,
-          dinein_price: dineinPrice,
+          price: Number(productData.price),
           cost_price: calculatedCost,
           category_id: productData.category_id,
           image_url: productData.image_url || '/logo.jpg',
