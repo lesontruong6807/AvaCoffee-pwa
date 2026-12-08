@@ -59,7 +59,7 @@ import {
 } from '@/lib/exportUtils';
 import { printTestTicket } from '@/lib/printerService';
 import { compressProductImage, estimateBase64SizeKB, recompressImageSource } from '@/lib/imageUtils';
-import { getShiftTimeError } from '@/lib/shifts';
+import { getShiftTimeError, OVERTIME_GRACE_MINUTES } from '@/lib/shifts';
 
 const generateShortId = (prefix: string = '') => {
   return `${prefix}${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 7)}`;
@@ -1069,8 +1069,10 @@ export default function AdminPage() {
         return;
       }
 
-      // Giờ vào / giờ ra phải nằm trong khung giờ của ca đã chọn
-      const otShiftError = getShiftTimeError(otShift, inH * 60 + inM) || getShiftTimeError(otShift, outH * 60 + outM);
+      // Giờ vào / giờ ra phải nằm trong khung giờ của ca đã chọn (quản lý được nới thêm 30 phút trước và sau ca)
+      const otShiftError =
+        getShiftTimeError(otShift, inH * 60 + inM, OVERTIME_GRACE_MINUTES) ||
+        getShiftTimeError(otShift, outH * 60 + outM, OVERTIME_GRACE_MINUTES);
       if (otShiftError) {
         toast.error(otShiftError);
         setSubmittingOt(false);
@@ -5040,6 +5042,10 @@ export default function AdminPage() {
                     />
                   </div>
                 </div>
+                <p className="text-[10px] text-coffee-medium -mt-1">
+                  Quản lý được chấm sớm / muộn tối đa 30 phút so với giờ ca:{' '}
+                  <strong>{otShift.includes('sáng') ? '05:00 - 12:00' : '16:30 - 21:30'}</strong>
+                </p>
 
                 {/* Ghi chú */}
                 <div className="space-y-1.5">
