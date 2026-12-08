@@ -17,6 +17,7 @@ import {
   ArrowLeft
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
+import { getShiftTimeError } from '@/lib/shifts';
 
 export default function TimeLogPage() {
   const [currentUser, setCurrentUser] = useState<any>(null);
@@ -30,7 +31,7 @@ export default function TimeLogPage() {
   const activeLog = logs.find(log => log.id === selectedActiveLogId) || activeLogs[0] || null;
 
   // Trạng thái Form chấm công
-  const [shift, setShift] = useState('Ca sáng (05:30 - 12:00)');
+  const [shift, setShift] = useState('Ca sáng (05:30 - 11:30)');
   const [timeInput, setTimeInput] = useState('');
   const [noteInput, setNoteInput] = useState('');
   const [gettingLocation, setGettingLocation] = useState(false);
@@ -73,6 +74,28 @@ export default function TimeLogPage() {
     if (!editReason.trim()) {
       toast.error('Vui lòng nhập lý do chỉnh sửa giờ ca làm!');
       return;
+    }
+
+    // Giờ sửa lại cũng phải nằm trong khung giờ của ca
+    const toMinutes = (t: string) => {
+      const [hh, mm] = t.split(':');
+      return parseInt(hh, 10) * 60 + parseInt(mm, 10);
+    };
+    const editInError = getShiftTimeError(editingLog.shift || '', toMinutes(editCheckInTime));
+    if (editInError) {
+      toast.error(editInError);
+      return;
+    }
+    if (editingLog.check_out_time && editCheckOutTime) {
+      const editOutError = getShiftTimeError(editingLog.shift || '', toMinutes(editCheckOutTime));
+      if (editOutError) {
+        toast.error(editOutError);
+        return;
+      }
+      if (toMinutes(editCheckOutTime) <= toMinutes(editCheckInTime)) {
+        toast.error('Giờ ra ca phải sau giờ vào ca!');
+        return;
+      }
     }
 
     setSubmittingEdit(true);
@@ -268,16 +291,10 @@ export default function TimeLogPage() {
     const totalMinutes = checkHour * 60 + checkMin;
 
     // 2. Kiểm tra giới hạn giờ khai báo theo ca
-    if (currentShift.startsWith('Ca sáng')) {
-      if (totalMinutes < 330 || totalMinutes > 720) {
-        toast.error('Giờ khai báo Ca sáng chỉ được trong khoảng từ 05:30 đến 12:00!');
-        return;
-      }
-    } else if (currentShift.startsWith('Ca chiều')) {
-      if (totalMinutes < 16 * 60 || totalMinutes > 21 * 60) {
-        toast.error('Giờ khai báo Ca chiều chỉ được trong khoảng từ 16:00 đến 21:00!');
-        return;
-      }
+    const shiftError = getShiftTimeError(currentShift, totalMinutes);
+    if (shiftError) {
+      toast.error(shiftError);
+      return;
     }
 
     // 3. Hiển thị thông báo xác nhận trước khi gửi
@@ -450,8 +467,8 @@ export default function TimeLogPage() {
                       onChange={(e) => setShift(e.target.value)}
                       className="w-full h-11 bg-[#FAF6F0] px-4 py-0 rounded-2xl text-xs border-none focus:ring-2 focus:ring-coffee-accent text-coffee-dark block"
                     >
-                      <option>Ca sáng (05:30 - 12:00)</option>
-                      <option>Ca chiều (16:00 - 21:00)</option>
+                      <option>Ca sáng (05:30 - 11:30)</option>
+                      <option>Ca chiều (17:00 - 21:00)</option>
                     </select>
                   </div>
                 ) : (

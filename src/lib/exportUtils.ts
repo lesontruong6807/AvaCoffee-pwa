@@ -211,7 +211,7 @@ export function exportRevenueToExcel(
   if (data.shifts) {
     wsData.push([]);
     wsData.push(['PHÂN BỔ THEO CA LÀM VIỆC (DÒNG TIỀN)']);
-    wsData.push(['CA SÁNG (05:30 - 12:00)']);
+    wsData.push(['CA SÁNG (05:30 - 11:30)']);
     wsData.push(['Số lượng đơn hàng ca sáng', `${data.shifts.morning.ordersCount} đơn`]);
     wsData.push(['Doanh thu thực thu ca sáng', fmtVND(data.shifts.morning.actualRevenue)]);
     if (data.shifts.morning.discount !== undefined) {
@@ -222,7 +222,7 @@ export function exportRevenueToExcel(
     wsData.push(['Chi phí nhập kho trong ca sáng', `-${fmtVND(data.shifts.morning.restockCost)}`]);
     wsData.push(['Tiền mặt thực thu trong két (Ca sáng)', fmtVND(data.shifts.morning.netCash)]);
     wsData.push([]);
-    wsData.push(['CA CHIỀU (16:00 - 21:00)']);
+    wsData.push(['CA CHIỀU (17:00 - 21:00)']);
     wsData.push(['Số lượng đơn hàng ca chiều', `${data.shifts.afternoon.ordersCount} đơn`]);
     wsData.push(['Doanh thu thực thu ca chiều', fmtVND(data.shifts.afternoon.actualRevenue)]);
     if (data.shifts.afternoon.discount !== undefined) {
@@ -389,7 +389,7 @@ export function exportRevenueToPDF(
 
     autoTable(doc, {
       startY: shiftStartY + 4,
-      head: [['Chỉ tiêu', '☀️ Ca Sáng (05:30 - 12:00)', '🌙 Ca Chiều (16:00 - 21:00)']],
+      head: [['Chỉ tiêu', '☀️ Ca Sáng (05:30 - 11:30)', '🌙 Ca Chiều (17:00 - 21:00)']],
       body: [
         ['Số lượng đơn hàng', `${data.shifts.morning.ordersCount} đơn`, `${data.shifts.afternoon.ordersCount} đơn`],
         ['Doanh thu thực thu', fmtVND(data.shifts.morning.actualRevenue), fmtVND(data.shifts.afternoon.actualRevenue)],
