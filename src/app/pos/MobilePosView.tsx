@@ -357,6 +357,56 @@ export default function MobilePosView({ onSwitchToDesktop }: MobilePosViewProps)
   const existingOrderTotal = existingOrder ? Number(existingOrder.total_amount || 0) : 0;
   const displayTotalAmount = (existingOrder ? existingOrderTotal : 0) + finalTotalAmount;
 
+  // Ô giảm giá cả đơn: theo số tiền (đ) hoặc theo phần trăm (%) - nằm ngay trên ô ghi chú đơn
+  const renderDiscountBox = () => (
+    <div className="bg-[#FAF6F0] p-3 rounded-2xl border border-coffee-light space-y-2">
+      <div className="flex items-center justify-between">
+        <span className="text-[10px] font-bold text-coffee-medium uppercase tracking-wider">Giảm giá</span>
+        <div className="flex bg-white rounded-lg p-0.5 border border-coffee-light">
+          <button
+            type="button"
+            onClick={() => { setDiscountType('amount'); setDiscountValue(0); }}
+            className={`px-2.5 py-1 rounded-md text-[9px] font-bold transition-all ${
+              discountType === 'amount' ? 'bg-coffee-primary text-white shadow-sm' : 'text-coffee-medium hover:text-coffee-dark'
+            }`}
+          >
+            Số tiền (đ)
+          </button>
+          <button
+            type="button"
+            onClick={() => { setDiscountType('percent'); setDiscountValue(0); }}
+            className={`px-2.5 py-1 rounded-md text-[9px] font-bold transition-all ${
+              discountType === 'percent' ? 'bg-coffee-primary text-white shadow-sm' : 'text-coffee-medium hover:text-coffee-dark'
+            }`}
+          >
+            Phần trăm (%)
+          </button>
+        </div>
+      </div>
+      <div className="flex items-center space-x-2">
+        <input
+          type="number"
+          inputMode="numeric"
+          min="0"
+          max={discountType === 'percent' ? 100 : undefined}
+          placeholder={discountType === 'amount' ? 'Số tiền giảm (ví dụ: 10000)...' : 'Phần trăm giảm (ví dụ: 10)...'}
+          value={discountValue || ''}
+          onChange={(e) => setDiscountValue(Math.max(0, Number(e.target.value)))}
+          className="flex-1 min-w-0 h-9 px-3 bg-white border border-coffee-light rounded-xl text-xs focus:ring-1 focus:ring-coffee-primary text-coffee-dark outline-none transition"
+        />
+        {discountValue > 0 && (
+          <button
+            type="button"
+            onClick={() => setDiscountValue(0)}
+            className="h-9 px-3 bg-white border border-red-200 text-red-500 rounded-xl text-xs hover:bg-red-50 transition font-bold"
+          >
+            Xóa
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
   // Chỉ áp dụng kết quả tải của lần chọn bàn MỚI NHẤT (bấm nhanh bàn A rồi bàn B không bị hiện lẫn món)
   const selectTableRequestRef = useRef(0);
   // Mã đơn ổn định khi bấm lại sau lỗi mạng -> không tạo đơn trùng
@@ -1100,6 +1150,8 @@ export default function MobilePosView({ onSwitchToDesktop }: MobilePosViewProps)
 
             {cart.length > 0 && (
               <div className="border-t border-coffee-light pt-3 space-y-3">
+                {renderDiscountBox()}
+
                 <input
                   type="text"
                   placeholder="Ghi chú đơn (ví dụ: ít ngọt, mang về...)"
@@ -1112,6 +1164,13 @@ export default function MobilePosView({ onSwitchToDesktop }: MobilePosViewProps)
                   <span>Tổng tiền món:</span>
                   <span className="font-bold text-coffee-dark">{totalCartAmount.toLocaleString('vi-VN')}đ</span>
                 </div>
+
+                {discountAmount > 0 && (
+                  <div className="flex justify-between items-center text-xs text-red-600">
+                    <span>Giảm giá{discountType === 'percent' ? ` (${Math.min(100, safeDiscountValue)}%)` : ''}:</span>
+                    <span className="font-bold">-{discountAmount.toLocaleString('vi-VN')}đ</span>
+                  </div>
+                )}
 
                 <div className="flex justify-between items-center border-t border-coffee-light/50 pt-2">
                   <span className="text-xs text-coffee-dark font-extrabold">Cần thu:</span>
@@ -1243,6 +1302,8 @@ export default function MobilePosView({ onSwitchToDesktop }: MobilePosViewProps)
             </div>
 
             <div className="border-t border-coffee-light pt-3 space-y-2.5 bg-white shrink-0">
+              {renderDiscountBox()}
+
               <input
                 type="text"
                 placeholder="Ghi chú đơn (ví dụ: ít ngọt, nhiều đá...)"
@@ -1251,9 +1312,21 @@ export default function MobilePosView({ onSwitchToDesktop }: MobilePosViewProps)
                 className="w-full h-8 px-2.5 bg-[#FAF6F0] border border-coffee-light rounded-xl text-xs text-coffee-dark outline-none"
               />
 
+              {discountAmount > 0 && (
+                <>
+                  <div className="flex justify-between items-center text-xs text-coffee-medium">
+                    <span>Tổng tiền món:</span>
+                    <span>{totalCartAmount.toLocaleString('vi-VN')}đ</span>
+                  </div>
+                  <div className="flex justify-between items-center text-xs text-red-600 font-bold">
+                    <span>Giảm giá{discountType === 'percent' ? ` (${Math.min(100, safeDiscountValue)}%)` : ''}:</span>
+                    <span>-{discountAmount.toLocaleString('vi-VN')}đ</span>
+                  </div>
+                </>
+              )}
               <div className="flex justify-between items-center text-xs text-coffee-medium">
-                <span>Tổng tiền:</span>
-                <span className="font-black text-coffee-primary text-base">{totalCartAmount.toLocaleString('vi-VN')}đ</span>
+                <span>{discountAmount > 0 ? 'Cần thu:' : 'Tổng tiền:'}</span>
+                <span className="font-black text-coffee-primary text-base">{finalTotalAmount.toLocaleString('vi-VN')}đ</span>
               </div>
 
               <div className="grid grid-cols-2 gap-2 pt-1">
